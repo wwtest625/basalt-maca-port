@@ -355,6 +355,10 @@ std::mutex& kquant_wide_mutex() {
 }
 
 int kquant_wide_mma_ready() {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): wide k-quant kernels use scalar pseudo-MMA; fall back to exact DP4A kernels.
+    return 0;
+#else
     static std::atomic<int> state[64];   // 0 unknown, -1 unsupported, 1 <=32 KiB smem, 2 <=64 KiB dynamic smem
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -399,6 +403,7 @@ int kquant_wide_mma_ready() {
         }
     }
     return v > 0 ? v : 0;
+#endif
 }
 
 template <bool IsQ5K>

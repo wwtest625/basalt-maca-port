@@ -31,6 +31,13 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 }  // namespace
 
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): mcGraph capture needs on-device validation; use eager MTP by default.
+    if (std::getenv("BASALT_MACA_GRAPH") == nullptr) {
+        err = "MTP graph capture disabled on MACA (set BASALT_MACA_GRAPH=1 to test)";
+        return false;
+    }
+#endif
     if (prefill_exec_[T]) return true;
     using namespace basalt::kernels;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
@@ -42,6 +49,13 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
 }
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): mcGraph capture needs on-device validation; use eager MTP by default.
+    if (std::getenv("BASALT_MACA_GRAPH") == nullptr) {
+        err = "MTP graph capture disabled on MACA (set BASALT_MACA_GRAPH=1 to test)";
+        return false;
+    }
+#endif
     if (prefill_dev_exec_[T]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
@@ -104,6 +118,13 @@ bool MtpDrafter::record_step(int j, bool copy_records, std::string& err) {
 }
 
 bool MtpDrafter::capture_round(int T, std::string& err) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): mcGraph capture needs on-device validation; use eager MTP by default.
+    if (std::getenv("BASALT_MACA_GRAPH") == nullptr) {
+        err = "MTP graph capture disabled on MACA (set BASALT_MACA_GRAPH=1 to test)";
+        return false;
+    }
+#endif
     cudaGraphExec_t& exec = round_exec_[tier_][T];
     if (exec) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
@@ -112,6 +133,13 @@ bool MtpDrafter::capture_round(int T, std::string& err) {
 }
 
 bool MtpDrafter::capture_step(int j, std::string& err) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): mcGraph capture needs on-device validation; use eager MTP by default.
+    if (std::getenv("BASALT_MACA_GRAPH") == nullptr) {
+        err = "MTP graph capture disabled on MACA (set BASALT_MACA_GRAPH=1 to test)";
+        return false;
+    }
+#endif
     cudaGraphExec_t& exec = step_exec_[tier_][j];
     if (exec) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }

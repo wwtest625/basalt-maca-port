@@ -1139,7 +1139,33 @@ void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64
     check("swiglu_clamped");
 }
 
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): exact direct FP32 dot (no TF32 split / fake MMA).  One block per output row,
+// each thread reads BF16 weight codes and FP32 activations and accumulates in FP32.
+__global__ void maca_bf16_rows_dot_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                          float* __restrict__ y, int T, int N, int K) {
+    const int n = blockIdx.x, t = blockIdx.y;
+    float acc = 0.0f;
+    for (int k = threadIdx.x; k < K; k += blockDim.x)
+        acc = fmaf(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(w + (int64_t) n * K + k)),
+                   x[(int64_t) t * K + k], acc);
+    __shared__ float red[256];
+    red[threadIdx.x] = acc;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) { if (threadIdx.x < o) red[threadIdx.x] += red[threadIdx.x + o]; __syncthreads(); }
+    if (threadIdx.x == 0) y[(int64_t) t * N + n] = red[0];
+}
+#endif  // USE_MACA
+
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): exact FP32 dot path (no fake TF32 MMA / cluster).
+    (void) tiles;
+    if (T <= 0 || N <= 0) return;
+    maca_bf16_rows_dot_kernel<<<dim3((unsigned) N, (unsigned) T), 256, 0, (cudaStream_t) stream>>>(x, w, y, (int) T, (int) N, (int) K);
+    check("bf16_rows_dot (MACA exact)");
+    return;
+#else
     if (T <= 0) return;
     if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
     if (tiles && N <= 64 && K >= 1024 && K % RT_KC == 0) {   // few outputs over a long K: a warp per 8 outputs, x staged once
@@ -1151,6 +1177,7 @@ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64
     bf16_rows_dot_kernel<<<dim3((unsigned) ((T + RD_T - 1) / RD_T), (unsigned) ((N + RD_N - 1) / RD_N)), 32, 0,
                            (cudaStream_t) stream>>>(x, w, y, T, N, K);
     check("bf16_rows_dot");
+#endif
 }
 
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {

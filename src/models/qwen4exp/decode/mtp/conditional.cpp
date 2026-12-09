@@ -25,6 +25,10 @@ bool MtpDrafter::prewarm(std::string& err) {
 }
 
 bool MtpDrafter::capture_cond(int T, int steps) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): conditional mcGraph capture disabled by default; caller falls back to eager MTP.
+    if (std::getenv("BASALT_MACA_GRAPH") == nullptr) return false;
+#endif
     cudaGraphExec_t& exec = cond_exec_[tier_][T];
     if (exec && cond_steps_[tier_][T] == steps) return true;
     if (exec) {

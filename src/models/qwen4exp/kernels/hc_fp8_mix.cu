@@ -17,14 +17,11 @@ std::mutex g_stub_mu;
 std::unordered_map<const void*, int> g_stub_copies;
 }  // namespace
 
-void hc_fp8_mix_register(const void* w, const std::uint8_t*, const std::uint16_t*) {
-    std::lock_guard<std::mutex> lock(g_stub_mu);
-    g_stub_copies[w] = 1;
+void hc_fp8_mix_register(const void*, const std::uint8_t*, const std::uint16_t*) {
+    // TODO(MACA-ACCURACY): no FP8-MIX read on MACA; never register a copy so has() stays false
+    // and callers take the exact non-fused GR path.
 }
-bool hc_fp8_mix_has(const void* w) {
-    std::lock_guard<std::mutex> lock(g_stub_mu);
-    return g_stub_copies.count(w) != 0;
-}
+bool hc_fp8_mix_has(const void*) { return false; }
 bool hc_fp8_mix_read(const HcFusedArgs&, void*) { return false; }
 
 namespace hc_fp8_mix_internal {

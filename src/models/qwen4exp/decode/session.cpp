@@ -420,6 +420,14 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
 
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split, int64_t layer_lo, int64_t layer_hi) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): CUDA Graph capture behaviour on MACA (mcGraph) needs on-device validation.
+    // Default to the eager (non-graph) path; opt in with BASALT_MACA_GRAPH=1 for testing.  Never fake success.
+    if (std::getenv("BASALT_MACA_GRAPH") == nullptr) {
+        err = "session_capture: CUDA Graph capture disabled on MACA (set BASALT_MACA_GRAPH=1 to test)";
+        return false;
+    }
+#endif
     if (gr.captured) return true;
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;

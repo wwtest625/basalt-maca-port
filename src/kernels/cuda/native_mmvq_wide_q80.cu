@@ -135,6 +135,10 @@ std::mutex& q80_wide_mutex() {
 }
 
 int q80_wide_mma_ready() {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): wide Q8_0 kernels use scalar pseudo-MMA; fall back to exact DP4A kernels.
+    return 0;
+#else
     static std::atomic<int> state[64];   // 0 unknown, -1 unsupported, 1 NTILES=1&2, 2 NTILES=1&2&4
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -168,6 +172,7 @@ int q80_wide_mma_ready() {
         }
     }
     return v > 0 ? v : 0;
+#endif
 }
 
 }  // namespace

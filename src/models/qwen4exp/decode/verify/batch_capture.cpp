@@ -64,8 +64,14 @@ bool Verifier::capture_batch(int R, std::string& err) {
 }
 
 bool Verifier::instantiate_batch(cudaGraphExec_t& ex, cudaGraph_t graph, std::string& err, bool priority) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cu-bridge graph instantiate takes 5 args; priority flag path unavailable.
+    (void) priority;
+    const cudaError_t ie = cudaGraphInstantiate(&ex, graph, nullptr, nullptr, 0);
+#else
     const cudaError_t ie = priority ? cudaGraphInstantiateWithFlags(&ex, graph, cudaGraphInstantiateFlagUseNodePriority)
                                     : cudaGraphInstantiate(&ex, graph, 0);
+#endif
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) { ex = nullptr; err = std::string("verify: batch instantiate: ") + cudaGetErrorString(ie); return false; }
     cudaGraphUpload(ex, cs_);

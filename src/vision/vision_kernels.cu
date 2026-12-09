@@ -1,5 +1,6 @@
 // src/vision/vision_kernels.cu - see vision_kernels.cuh.
 #include "vision_kernels.cuh"
+#include "basalt/maca/maca_compat.cuh"
 
 #include <cstdint>
 
@@ -116,9 +117,14 @@ __global__ void qkv_epilogue_k(const float* g, const float* bias, const float* r
 }
 
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar f16 MMA fallback; replace with MATLASS/mcBLAS before GPU deployment.
+    basalt_mma_f16(c, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
@@ -227,7 +233,12 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
             for (int dt = 0; dt < NT; ++dt) {
                 uint32_t b0, b1;
                 const uint32_t addr = (uint32_t) __cvta_generic_to_shared(&sV[(kt * 16 + (lane & 15)) * DS + dt * 8]);
+#ifdef USE_MACA
+                // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS before GPU deployment.
+                basalt_ldmatrix2(b0, b1, reinterpret_cast<const void*>((uintptr_t) addr));
+#else
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(addr));
+#endif
                 mma16816(o[dt], a, b0, b1);
             }
         }

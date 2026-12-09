@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <algorithm>
 #include <climits>
@@ -55,6 +56,12 @@ void* current_context() {
         return nullptr;
     }
     void* fn = nullptr;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): the CUDA driver entry-point query is not available on MACA; cu-bridge's
+    // wcudaGetDriverEntryPoint takes 3 arguments and has no query-result out-parameter.  Return
+    // nullptr so callers keep the runtime-managed context path.
+    return nullptr;
+#else
     cudaDriverEntryPointQueryResult q{};
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12050
     const cudaError_t e = cudaGetDriverEntryPointByVersion("cuCtxGetCurrent", &fn, 12000, cudaEnableDefault, &q);
@@ -67,6 +74,7 @@ void* current_context() {
     }
     void* ctx = nullptr;
     return reinterpret_cast<int (*)(void**)>(fn)(&ctx) == 0 ? ctx : nullptr;
+#endif
 }
 
 namespace {

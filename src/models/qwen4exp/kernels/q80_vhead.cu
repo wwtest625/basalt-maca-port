@@ -10,6 +10,8 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
+#include "basalt/kernels/dp4a.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -57,7 +59,12 @@ constexpr unsigned long long kPubWaitNs = 2000000ull;     // a share waits this 
 constexpr unsigned long long kLinkWaitNs = 200000000ull;  // either card waits this long for the other's input or list
 __device__ __forceinline__ unsigned long long dm_now_ns() {
     unsigned long long t;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): globaltimer unavailable on MACA; use host clock().
+    t = (unsigned long long) clock();
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 
@@ -234,9 +241,15 @@ constexpr size_t kWideSmem = (size_t) kWideMt * 16 * (kTileStride<NB> + 4 * NB);
 
 __device__ __forceinline__ void mma_s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar s8 MMA fallback; replace with mcBLAS/MATLASS before GPU deployment.
+    const unsigned aw[4] = {a0, a1, a2, a3};
+    basalt_mma_s8(d, aw, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
                  : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+#endif
 }
 
 // x is the launch before's output: plain loads (no __restrict__, no __ldg), so none moves above pdl_wait.
@@ -420,7 +433,8 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
         for (int t = 0; t < 8; ++t) {
             v[t] = __ldg(q + t);
             sum = DP4A(v[t], 0x01010101, sum);
-            sabs = __dp4a((unsigned) __vabs4((unsigned) v[t]), 0x01010101u, sabs);   // |-128| counts 128
+            // TODO(MACA-ACCURACY): __dp4a -> DP4A macro (software int8 dot on MACA).
+            sabs = DP4A((unsigned) __vabs4((unsigned) v[t]), 0x01010101u, sabs);   // |-128| counts 128
         }
         const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
         const float d = __low2float(*reinterpret_cast<const half2*>(&dsb));

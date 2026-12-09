@@ -25,6 +25,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/diag.hpp"
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -89,9 +90,14 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
 namespace {
 // The shared expert's per-token gate as its own kernel applied it: a separate IEEE product, never fused into the sum.
 __device__ __forceinline__ float sh_mul(float a, float b) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): round-to-nearest multiply is the default IEEE product; no explicit PTX needed.
+    return a * b;
+#else
     float d;
     asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
     return d;
+#endif
 }
 __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
                                   const DmPlan* __restrict__ plan, const float* __restrict__ weights,
@@ -125,11 +131,23 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
 }
 __device__ __forceinline__ unsigned ld_acquire_gpu(const unsigned* p) {
     unsigned v;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): acquire load lowered to volatile read + fence.
+    __threadfence();
+    v = *reinterpret_cast<const volatile unsigned*>(p);
+#else
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#endif
     return v;
 }
 __device__ __forceinline__ void st_release_gpu(unsigned* p, unsigned v) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): release store lowered to volatile write + fence.
+    *reinterpret_cast<volatile unsigned*>(p) = v;
+    __threadfence();
+#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 // DEC_GLUE & 4: the same sums, four columns a thread with every row loaded before the first add; DEP: a
 // programmatic dependent of dec_moe_wait - CUDA0's rows, the weights and the shared row (all final once the wait

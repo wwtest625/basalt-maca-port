@@ -1,3 +1,39 @@
+// src/models/qwen4exp/kernels/hc_fp8_mix.cu - MACA port: host entry points.
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): the FP8-TMA gated-residual hyper-connection read (E4M3 mma.sync + TMA
+// descriptor loads from basalt/kernels/fp8_tma/fp8_gemm.cuh) is unavailable on MACA.  These
+// compile-through stubs implement the declared API with no computation; callers must not use
+// the FP8-MIX path until Phase 4 replaces it with mcBLASLt FP8 + MACA quantization.  The original
+// CUDA implementation is preserved verbatim in the #else branch below.
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "hc_fp8_mix_internal.hpp"
+#include <cstdint>
+#include <mutex>
+#include <unordered_map>
+
+namespace basalt::kernels {
+namespace {
+std::mutex g_stub_mu;
+std::unordered_map<const void*, int> g_stub_copies;
+}  // namespace
+
+void hc_fp8_mix_register(const void* w, const std::uint8_t*, const std::uint16_t*) {
+    std::lock_guard<std::mutex> lock(g_stub_mu);
+    g_stub_copies[w] = 1;
+}
+bool hc_fp8_mix_has(const void* w) {
+    std::lock_guard<std::mutex> lock(g_stub_mu);
+    return g_stub_copies.count(w) != 0;
+}
+bool hc_fp8_mix_read(const HcFusedArgs&, void*) { return false; }
+
+namespace hc_fp8_mix_internal {
+bool read_on(const HcFusedArgs&, Route, void*) { return false; }
+bool stream_kernel(const HcFusedArgs&, bool, void*) { return false; }
+}  // namespace hc_fp8_mix_internal
+
+}  // namespace basalt::kernels
+#else  // !USE_MACA
 // src/models/qwen4exp/kernels/hc_fp8_mix.cu - the hyper-connection read of a verify window at the 2048-wide shape (hc_lr 256)
 // as NInfer's FP8 gated-residual mix chain (Apache-2.0, see THIRD_PARTY_LICENSES), ported verbatim from ninfer
 // src/ops/gated_residual/mix/fp8/rtx5090/{fused_prefill.cuh (combine_stream_encode), small.cuh (down_small,
@@ -1072,3 +1108,5 @@ bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
 }  // namespace hc_fp8_mix_internal
 
 }  // namespace basalt::kernels
+
+#endif  // USE_MACA

@@ -193,6 +193,13 @@ __device__ __forceinline__ void basalt_mma_f16(C4 (&c)[4], const A4 (&a)[4], uns
     for (int i = 0; i < 4; ++i) c[i] += basalt_dot_f16_word(a[i], bw[i >> 1]);
 }
 
+// Pointer-form overload for callers holding a float* accumulator and packed uint32_t* A operands.
+__device__ __forceinline__ void basalt_mma_f16(float* c, const uint32_t* a, unsigned b0, unsigned b1) {
+    const unsigned bw[2] = {b0, b1};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) c[i] += basalt_dot_f16_word(a[i], bw[i >> 1]);
+}
+
 // ldmatrix-style shared reads: pack the first 4 half2 words of p into the output registers.
 template <typename R0, typename R1>
 __device__ __forceinline__ void basalt_ldmatrix2(R0& r0, R1& r1, const void* p) {

@@ -7,6 +7,7 @@
 #include "smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <algorithm>
 #include <atomic>

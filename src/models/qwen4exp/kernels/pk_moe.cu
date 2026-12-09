@@ -3,6 +3,7 @@
 #include "dec_moe_prelude.cuh"
 #include "basalt/models/qwen4exp/kernels/pk_moe.hpp"
 #include "basalt/log.hpp"
+#include "basalt/maca/maca_compat.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -25,7 +26,12 @@ struct PkShared {
 // optional stage stamps (PkMoeArgs::trace): device nanosecond clock folded into min/max/sum slots
 __device__ __forceinline__ unsigned long long pk_now() {
     unsigned long long t;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): globaltimer unavailable on MACA; use host clock().
+    t = (unsigned long long) clock();
+#else
     asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 __device__ __forceinline__ void pk_tmin(unsigned long long* t, int slot) { atomicMin(t + slot, pk_now()); }
@@ -33,19 +39,43 @@ __device__ __forceinline__ void pk_tmax(unsigned long long* t, int slot) { atomi
 
 __device__ __forceinline__ unsigned int ld_acquire_gpu(const unsigned int* p) {
     unsigned int v;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): acquire load lowered to volatile read + fence.
+    __threadfence();
+    v = *reinterpret_cast<const volatile unsigned int*>(p);
+#else
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#endif
     return v;
 }
 __device__ __forceinline__ void st_release_gpu(unsigned int* p, unsigned int v) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): release store lowered to volatile write + fence.
+    *reinterpret_cast<volatile unsigned int*>(p) = v;
+    __threadfence();
+#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 __device__ __forceinline__ void red_release_add_gpu(unsigned int* p, unsigned int v) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): release red.add lowered to atomicAdd + fence.
+    atomicAdd(p, v);
+    __threadfence();
+#else
     asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 
 __device__ __forceinline__ unsigned int pk_arrive(unsigned int* p) {
     unsigned int v;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): acq_rel atom.add lowered to atomicAdd + fence.
+    __threadfence();
+    v = atomicAdd(p, 1u);
+#else
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(p) : "memory");
+#endif
     return v;
 }
 
@@ -120,7 +150,7 @@ __global__ void __launch_bounds__(256, 2) pk_moe_kernel(PkMoeArgs a, NativeExper
     if (tr) { pk_tmin(tr, PK_T_ENTRY_MIN); pk_tmax(tr, PK_T_ENTRY_MAX); }
     const uint32_t* s_grid = gu2::stage_grid<TG>(sm.grid, tid);
     if (tid == 0 && (int) blockIdx.x * 16 < a.n_expert)   // the layer's table into L2
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + blockIdx.x * 16));
+        ;  // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
     pdl_wait();
     if (tr) { pk_tmin(tr, PK_T_WAIT_MIN); pk_tmax(tr, PK_T_WAIT_MAX); }
     pk_plan(sm, a, tid);

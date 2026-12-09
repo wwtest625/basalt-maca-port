@@ -12,6 +12,7 @@
 #include "basalt/core/draft_cum.hpp"
 
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -259,15 +260,32 @@ __device__ __forceinline__ uint32_t* ctl_word(CommitCtl* c, int set, int which) 
 }
 __device__ __forceinline__ uint32_t ld_acquire(const uint32_t* p) {
     uint32_t v;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): acquire load lowered to volatile read + fence.
+    __threadfence();
+    v = *reinterpret_cast<const volatile uint32_t*>(p);
+#else
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#endif
     return v;
 }
 __device__ __forceinline__ void st_release(uint32_t* p, uint32_t v) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): release store lowered to volatile write + fence.
+    *reinterpret_cast<volatile uint32_t*>(p) = v;
+    __threadfence();
+#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 __device__ __forceinline__ unsigned long long globaltimer() {
     unsigned long long t;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): globaltimer unavailable on MACA; use host clock().
+    t = (unsigned long long) clock();
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 // Block-wide wait until *p == want, bounded (wait_abort.hpp): a commit that never ran sets the abort word and the
@@ -492,7 +510,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
             const char* src = (const char*) pf.p[r] + ro;
             if (take >= 16) {
-                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) (take & ~15ull)) : "memory");
+                // TODO(MACA-ACCURACY): L2 bulk prefetch hint skipped on MACA (no numerical effect).
                 last = src + (take & ~15ull) - 16;
             }
             o += take;
@@ -1218,7 +1236,12 @@ void ple_hist_scatter(float* const* slots, const float* work, const SegRow* rows
 // a GPU timestamp (ns, %globaltimer) into buf[i] - the verify window's stage profiler
 namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
     unsigned long long t;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): globaltimer unavailable on MACA; use host clock().
+    t = (unsigned long long) clock();
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     buf[i] = t;
 } }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {

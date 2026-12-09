@@ -5,6 +5,9 @@
 // Phase 4 will replace them with MATLASS FP4 kernels or disable the NVFP4 model path.
 #include "basalt/prefill/moe_fp4.hpp"
 namespace basalt::prefill::fp4 {
+
+// TODO(MACA-ACCURACY): TMA descriptor widths are unavailable on MACA; report no fit.
+bool tma_fits(int, int) { return false; }
 size_t a4_bytes(int64_t rows, int64_t cols, int experts) {     return 0; }
 
 size_t scale_count(int64_t rows, int experts) {     return 0; }

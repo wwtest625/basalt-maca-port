@@ -21,8 +21,12 @@ bool stage_preflight(int device, std::string& err) {
         err = "CUDA" + std::to_string(device) + ": CUDA device is not visible";
         return false;
     }
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cudaInitDevice is unavailable on MACA; cudaSetDevice below initializes the context.
+#else
     cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
     cudaGetLastError();
+#endif
     int previous = -1;
     if (const cudaError_t e = cudaGetDevice(&previous); e != cudaSuccess) return fail("cudaGetDevice", e);
     if (const cudaError_t e = cudaSetDevice(device); e != cudaSuccess) return fail("cudaSetDevice", e);

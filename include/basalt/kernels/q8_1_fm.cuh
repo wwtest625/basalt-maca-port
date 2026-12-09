@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "basalt/maca/maca_compat.cuh"
 
 namespace basalt::kernels {
 
@@ -17,10 +18,38 @@ struct Q81Fm {
     int8_t qs[32];
 };
 
-__device__ __forceinline__ float fm_max(float a, float b) { float y; asm("max.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
-__device__ __forceinline__ float fm_abs(float a) { float y; asm("abs.ftz.f32 %0, %1;" : "=f"(y) : "f"(a)); return y; }
-__device__ __forceinline__ float fm_add(float a, float b) { float y; asm("add.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
-__device__ __forceinline__ float fm_div(float a, float b) { float y; asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
+__device__ __forceinline__ float fm_max(float a, float b) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): ftz max -> fmaxf (no flush-to-zero on MACA).
+    return fmaxf(a, b);
+#else
+    float y; asm("max.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y;
+#endif
+}
+__device__ __forceinline__ float fm_abs(float a) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): ftz abs -> fabsf.
+    return fabsf(a);
+#else
+    float y; asm("abs.ftz.f32 %0, %1;" : "=f"(y) : "f"(a)); return y;
+#endif
+}
+__device__ __forceinline__ float fm_add(float a, float b) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): ftz add -> plain add.
+    return a + b;
+#else
+    float y; asm("add.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y;
+#endif
+}
+__device__ __forceinline__ float fm_div(float a, float b) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): approx div -> exact division.
+    return a / b;
+#else
+    float y; asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y;
+#endif
+}
 
 /// The code of `xi` in a block of scale `d` (finite) and largest magnitude `amax`.
 __device__ __forceinline__ int8_t q8_1_code_fm(float xi, float d, float amax) {

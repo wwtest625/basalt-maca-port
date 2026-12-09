@@ -1,3 +1,20 @@
+// src/models/qwen4exp/kernels/mid_chain.cu - MACA port: host entry points.
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): the mid-chain attention/projection kernels (CUtensorMap/TMA, cp.async.bulk,
+// mbarrier and mma.sync via attn_chain_kernel.cuh) are unavailable on MACA.  These compile-through
+// stubs report unsupported and produce no output; Phase 4 will replace them with MATLASS/mcBLASLt
+// and a MACA attention implementation.  The original CUDA code is preserved in the #else branch.
+#include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+namespace basalt::kernels {
+
+void mid_chain_init() {}
+bool mid_chain_supported(const MidChainArgs&) { return false; }
+int mid_chain_ring_slots(int, int, int) { return 0; }
+bool mid_chain_out_exact(int, const void*, int, int) { return false; }
+void mid_chain(const MidChainArgs&, void*) {}
+
+}  // namespace basalt::kernels
+#else  // !USE_MACA
 // src/models/qwen4exp/kernels/mid_chain.cu - see include/basalt/models/qwen4exp/kernels/mid_chain.hpp.
 //
 // Its own translation unit: the device code of dense_tc.cu / gdn_window.cu / hc_fused.cu (and the helpers of
@@ -752,3 +769,5 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
 }
 
 }  // namespace basalt::kernels
+
+#endif  // USE_MACA

@@ -1,3 +1,19 @@
+// src/models/qwen4exp/kernels/qsa_prompt_attn.cu - MACA port: host entry points.
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): the QSA prompt attention tensor-core kernel (mma.sync f16 + TMA/NVFP4
+// paths in qsa_prompt_attn_body.inc) is not equivalent on MACA.  These compile-through stubs
+// return false so callers fall back to the FP32 decode kernel; Phase 4 will replace them with
+// mcFlashAttn.  The original CUDA implementation is preserved verbatim in the #else branch.
+#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+namespace basalt::kernels {
+
+bool qsa_prompt_attn_batch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t,
+                           const QsaShapes&, float*, int64_t, void*) { return false; }
+bool qsa_prompt_attn_gated(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t,
+                           const QsaShapes&, const float*, uint16_t*, int64_t, void*) { return false; }
+
+}  // namespace basalt::kernels
+#else  // !USE_MACA
 // src/models/qwen4exp/kernels/qsa_prompt_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp.
 #include <cstdlib>
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -64,3 +80,5 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
 }
 
 }  // namespace basalt::kernels
+
+#endif  // USE_MACA

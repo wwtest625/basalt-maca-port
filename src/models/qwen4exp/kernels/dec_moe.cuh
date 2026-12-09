@@ -6,6 +6,8 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include "basalt/maca/maca_compat.cuh"
+#include "basalt/kernels/dp4a.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -15,7 +17,12 @@ static_assert(kVerifyDmMaxT * 10 <= kDmCap, "a window of the tail's rows fits it
 
 __device__ __forceinline__ unsigned long long dm_clock() {
     unsigned long long t;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): globaltimer unavailable on MACA; use host clock() as a coarse timestamp.
+    t = (unsigned long long) clock();
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 
@@ -294,7 +301,13 @@ __device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
 
 __device__ __forceinline__ unsigned dm_ld_acquire(const unsigned* p) {
     unsigned v;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): acquire load lowered to a volatile read; no cross-device GPU acquire on MACA.
+    __threadfence();
+    v = *reinterpret_cast<const volatile unsigned*>(p);
+#else
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#endif
     return v;
 }
 
@@ -384,7 +397,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     __shared__ uint16_t s_gs[kDmGlueExperts];
     __shared__ int2 s_wtot[kDmWarps];
     __shared__ int s_dup;
-    __shared__ alignas(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
+    __shared__ __align__(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
     const int tid = threadIdx.x, n = a.n_tok * a.k;
     const bool lead = blockIdx.x == 0;
     if (!lead) pdl_trigger();   // the lead block lets the SwiGLU and down launches start once the plan is out
@@ -395,8 +408,9 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
             return;
         }
         if (tid < 32 && tid * 32 < a.n_expert) {   // the layer's residency rows into L2
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res0 + tid * 32));
-            if (a.ring.res1 != nullptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res1 + tid * 32));
+            // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
+            (void) 0;
+            if (a.ring.res1 != nullptr) { /* TODO(MACA-ACCURACY): L2 prefetch skipped on MACA. */ }
         }
         pdl_wait();
         dm_glue_ring(a.ring, a.xq, tid);
@@ -408,7 +422,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     if (tid == 0) s_dup = 0;
     const uint32_t* s_grid = gu2::stage_grid<TG>(s_grid_buf, tid);
     if (tid == 0 && (int) blockIdx.x * 16 < a.n_expert)   // the layer's table into L2
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + blockIdx.x * 16));
+        ;  // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
     const int tok = tid / a.k, warp = tid >> 5, lane = tid & 31;
     __syncthreads();   // the masks are zero before any entry marks one
     pdl_wait();
@@ -621,8 +635,9 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
             return;
         }
         if (tid < 32 && tid * 32 < a.n_expert) {   // the layer's residency rows into L2
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res0 + tid * 32));
-            if (a.ring.res1 != nullptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res1 + tid * 32));
+            // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
+            (void) 0;
+            if (a.ring.res1 != nullptr) { /* TODO(MACA-ACCURACY): L2 prefetch skipped on MACA. */ }
         }
         pdl_wait();
         dm_glue_ring(a.ring, a.xq, tid);
@@ -634,7 +649,7 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     for (int i = tid; i < a.n_expert; i += 256) s_tab[i] = 0u;
     if (tid == 0) s_dup = 0;
     if (tid == 0 && wb * 16 < a.n_expert)   // the layer's table into L2
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + wb * 16));
+        ;  // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
     const int tok = tid / a.k, warp = tid >> 5, lane = tid & 31;
     if (counted) {   // xq and the ids are out once both counts are in
         if (tid == 0) {
@@ -929,7 +944,12 @@ struct DmWatch {
 
 __device__ __forceinline__ unsigned long long dm_now() {
     unsigned long long t;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): globaltimer unavailable on MACA; use host clock() as a coarse timestamp.
+    t = (unsigned long long) clock();
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 
@@ -1181,7 +1201,13 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
         bool ok = true;
         unsigned int v, spins = 0;
         while (true) {
+#ifdef USE_MACA
+            // TODO(MACA-ACCURACY): acquire load lowered to volatile read + fence.
+            __threadfence();
+            v = *reinterpret_cast<const volatile unsigned int*>(bar);
+#else
             asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(v) : "l"(bar) : "memory");
+#endif
             if (v >= target) break;
             spin_pause();
             if ((++spins & 255u) != 0u) continue;
@@ -1258,8 +1284,9 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
                 for (int t = 0; t < kDmWarmTok; ++t) {
                     if (t < pt) {
                         const int4 xv = ((const int4*) (sx + (size_t) t * a.n_embd))[c];
-                        int si = __dp4a(w.x, xv.x, 0);
-                        si = __dp4a(w.y, xv.y, si); si = __dp4a(w.z, xv.z, si); si = __dp4a(w.w, xv.w, si);
+                        // TODO(MACA-ACCURACY): __dp4a -> DP4A macro (software int8 dot on MACA).
+                        int si = DP4A(w.x, xv.x, 0);
+                        si = DP4A(w.y, xv.y, si); si = DP4A(w.z, xv.z, si); si = DP4A(w.w, xv.w, si);
                         acc[t] += sw * sd[t * nblk + c / 2] * (float) si;
                     }
                 }
@@ -1477,15 +1504,27 @@ struct DmTmaShared {
 
 __device__ __forceinline__ uint32_t dm_smem(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void dm_bulk(void* dst, const void* src, uint32_t bytes, unsigned long long* bar) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): TMA cp.async.bulk + mbarrier unavailable on MACA; direct copy, no async pipeline.
+    (void) bar;
+    memcpy(dst, src, bytes);
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(dm_smem(bar)), "r"(bytes) : "memory");
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  :: "r"(dm_smem(dst)), "l"(src), "r"(bytes), "r"(dm_smem(bar)) : "memory");
+#endif
 }
 __device__ __forceinline__ void dm_bar_wait(unsigned long long* bar, uint32_t parity) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): mbarrier parity wait -> block barrier.
+    (void) bar; (void) parity;
+    __syncthreads();
+#else
     uint32_t ok = 0;
     while (!ok)
         asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
                      : "=r"(ok) : "r"(dm_smem(bar)), "r"(parity) : "memory");
+#endif
 }
 
 // sm's groups (ng, start, gptr, tok, dst set) through the bulk-copy pipeline: block b of nb takes items b, b + nb, ...
@@ -1523,7 +1562,12 @@ __device__ int dm_experts_tma(DmTmaShared& sm, int ng, const block_q8_1* __restr
         if (k > 0) __syncthreads();              // stage (k - 1) is consumed: refill it
         if (tid == 0) {
             // the warps read the stage with generic loads; the refill is an async-proxy write
+#ifdef USE_MACA
+            // TODO(MACA-ACCURACY): async proxy fence unavailable on MACA; block barrier.
+            __syncthreads();
+#else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
             issue(k + kTmaStages - 1);
         }
         const int st = (base + k) % kTmaStages;
@@ -1571,9 +1615,15 @@ __device__ int dm_experts_tma(DmTmaShared& sm, int ng, const block_q8_1* __restr
 
 __device__ __forceinline__ void dm_bars_init(DmTmaShared& sm) {
     if (threadIdx.x == 0) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): mbarrier/cluster init unavailable on MACA; block barrier.
+        (void) sm;
+        __syncthreads();
+#else
         for (int i = 0; i < kTmaStages; ++i)
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(dm_smem(&sm.bar[i])) : "memory");
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
 }
 
@@ -1660,7 +1710,7 @@ __global__ void __launch_bounds__(256) dm_gu_kernel(const DmPlan* __restrict__ p
                                                     NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up) {
     const int ng = plan->counts[0];
     if ((int) blockIdx.y >= ng) return;
-    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
+    __shared__ __align__(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = blockIdx.x * (GU_ROWS * NR) + warp;

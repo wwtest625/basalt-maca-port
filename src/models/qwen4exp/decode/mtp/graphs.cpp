@@ -12,7 +12,12 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
         if (graph) cudaGraphDestroy(graph);
         return false;
     }
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cu-bridge graph instantiate takes 5 args.
+    if (ce != cudaSuccess || cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
+#else
     if (ce != cudaSuccess || cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) {
+#endif
         if (graph) cudaGraphDestroy(graph);
         err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ce);
         return false;

@@ -485,7 +485,12 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                       cudaGetErrorString(ce) + " (a synchronous call in the layer?)";
                 return false;
             }
+#ifdef USE_MACA
+            // TODO(MACA-ACCURACY): cu-bridge's cudaGraphInstantiate requires 5 args (extra node + log buffer).
+            if (cudaGraphInstantiate(out, graph, nullptr, nullptr, 0) != cudaSuccess) {
+#else
             if (cudaGraphInstantiate(out, graph, 0) != cudaSuccess) {
+#endif
                 cudaGraphDestroy(graph);
                 err = "session_capture: instantiate failed at layer " + std::to_string(l);
                 return false;
@@ -1103,7 +1108,12 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         err = std::string("session_capture_token: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cu-bridge's cudaGraphInstantiate requires 5 args.
+    const cudaError_t ie = cudaGraphInstantiate(&tg.exec, graph, nullptr, nullptr, 0);
+#else
     const cudaError_t ie = cudaGraphInstantiate(&tg.exec, graph, 0);
+#endif
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {
         err = std::string("session_capture_token: instantiate: ") + cudaGetErrorString(ie);

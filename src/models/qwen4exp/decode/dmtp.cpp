@@ -1036,7 +1036,12 @@ bool DmtpDrafter::capture(int sess, bool staged, const float* emb, const float* 
         err = "dmtp: begin capture";
         return false;
     }
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cu-bridge graph instantiate takes 5 args.
+    if (ce != cudaSuccess || cudaGraphInstantiate(&gexec_[(size_t) sess], graph, nullptr, nullptr, 0) != cudaSuccess) {
+#else
     if (ce != cudaSuccess || cudaGraphInstantiate(&gexec_[(size_t) sess], graph, 0) != cudaSuccess) {
+#endif
         if (graph) cudaGraphDestroy(graph);
         err = std::string("dmtp: draft capture: ") + cudaGetErrorString(ce);
         return false;

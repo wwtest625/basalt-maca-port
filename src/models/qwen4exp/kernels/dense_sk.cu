@@ -1,3 +1,13 @@
+// src/models/qwen4exp/kernels/dense_sk.cu - MACA port: host entry points.
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): the int8-row tensor-core GEMM (mma.sync + __dp4a/TMA) is unavailable on MACA;
+// these compile-through stubs report unsupported and produce no output.  Phase 4 will use mcBLASLt.
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+namespace basalt::kernels {
+bool dense_sk_supported(int, int, int, int, const void*, const void*, const void*) noexcept { return false; }
+void dense_sk(const void*, float*, int, const void*, float*, int, const void*, int, int, void*) {}
+}  // namespace basalt::kernels
+#else  // !USE_MACA
 // src/models/qwen4exp/kernels/dense_sk.cu - int8-row projections of a decode window of any width: tiles of 1 to 8 tokens
 // in one pass over the weights, and windows past 8 tokens in dense_sk_mma_kernel, the same arithmetic on tensor cores.
 // In the tile kernel a warp owns a weight row and every lane holds a contiguous run of it in registers before the
@@ -420,3 +430,5 @@ void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, 
 }
 
 }  // namespace basalt::kernels
+
+#endif  // USE_MACA

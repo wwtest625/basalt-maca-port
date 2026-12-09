@@ -52,7 +52,12 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
     auto stamp = [&](int s, int i) {
         if (a.stamps_m != nullptr && blockIdx.x == 0 && threadIdx.x == 0) {
             unsigned long long t;
+#ifdef USE_MACA
+            // TODO(MACA-ACCURACY): globaltimer unavailable on MACA; use host clock().
+            t = (unsigned long long) clock();
+#else
             asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
             a.stamps_m[s * 8 + i] = t;
         }
     };
@@ -229,7 +234,12 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
             if (*(volatile unsigned int*) abort != 0u) *(volatile uint32_t*) a.done_m = 0xffffffffu;
             if (a.stamps_m != nullptr) {
                 unsigned long long t;
+#ifdef USE_MACA
+                // TODO(MACA-ACCURACY): globaltimer unavailable on MACA; use host clock().
+                t = (unsigned long long) clock();
+#else
                 asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
                 a.stamps_m[s * 8 + 4] = t;
             }
         }
@@ -239,3 +249,4 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
 
 }  // namespace
 }  // namespace basalt::kernels
+#include "basalt/maca/maca_compat.cuh"

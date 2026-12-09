@@ -66,7 +66,12 @@ bool MtpDrafter::capture_cond(int T, int steps) {
         np.conditional.type = cudaGraphCondTypeIf;
         np.conditional.size = 1;
         cudaGraphNode_t node = nullptr;
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): cu-bridge's cudaGraphAddNode takes 5 args (no dependency-count placeholder).
+        ok = cudaGraphAddNode(&node, top, &prev, 1, &np) == cudaSuccess;
+#else
         ok = cudaGraphAddNode(&node, top, &prev, nullptr, 1, &np) == cudaSuccess;
+#endif
         if (!ok) break;
         cudaGraph_t body = np.conditional.phGraph_out[0];
         ok = cudaStreamBeginCaptureToGraph(cs_, body, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal) ==
@@ -85,7 +90,12 @@ bool MtpDrafter::capture_cond(int T, int steps) {
         ok = cudaStreamEndCapture(cs_, &captured) == cudaSuccess && rec;
         prev = node;
     }
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cu-bridge graph instantiate takes 5 args.
+    if (ok) ok = cudaGraphInstantiate(&exec, top, nullptr, nullptr, 0) == cudaSuccess;
+#else
     if (ok) ok = cudaGraphInstantiate(&exec, top, 0) == cudaSuccess;
+#endif
     if (top) cudaGraphDestroy(top);
     if (ok) {
         cudaGraphUpload(exec, cs_);

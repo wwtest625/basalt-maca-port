@@ -68,14 +68,31 @@ __device__ __forceinline__ int head_of_lane(int lane) {
 }
 
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store; no async pipeline.
+    basalt_cp16(smem, gmem);
+#else
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
+#endif
 }
 __device__ __forceinline__ void cp_async8(void* smem, const void* gmem) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store; no async pipeline.
+    basalt_cp8(smem, gmem);
+#else
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(s), "l"(gmem));
+#endif
 }
-__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_async_wait_all() {
+#ifdef USE_MACA
+    basalt_cp_commit();
+    basalt_cp_wait();
+#else
+    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::);
+#endif
+}
 
 // Shared chunk rows hold the pool's fp16, int8 or packed Q4_0 data. Only int8 stages separate scales.
 template <int KV_MODE> struct ChunkSmem {
@@ -354,6 +371,13 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
 
 // sigmoid gate with the fast-math sequence native_qsa_gate_apply compiles to
 __device__ __forceinline__ float gate_fast(float x, float raw) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): fast-math sigmoid PTX sequence -> fmaf/exp2f/div; bit-exactness must be
+    // verified on hardware (Phase 4 can replace with mcFlashAttn epilogue).
+    const float t = raw * -1.4426950408889634f;
+    const float d = exp2f(t) + 1.0f;
+    return x / d;
+#else
     float y;
     asm("{\n\t.reg .f32 t, e, d, r;\n\t"
         "mul.ftz.f32 t, %2, 0fBFB8AA3B;\n\t"
@@ -363,6 +387,7 @@ __device__ __forceinline__ float gate_fast(float x, float raw) {
         "mul.ftz.f32 %0, %1, r;\n\t}"
         : "=f"(y) : "f"(x), "f"(raw));
     return y;
+#endif
 }
 
 
@@ -480,12 +505,29 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 __device__ __forceinline__ void mma_16816(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar f16 MMA fallback; replace with MATLASS/mcBLAS before GPU deployment.
+    basalt_mma_f16(d, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_async_commit() {
+#ifdef USE_MACA
+    basalt_cp_commit();
+#else
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template <int N> __device__ __forceinline__ void cp_async_wait() {
+#ifdef USE_MACA
+    basalt_cp_wait();
+#else
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
 
 __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -785,19 +827,34 @@ __device__ __forceinline__ void v_wait(int pending) {   // cp.async groups still
 }
 
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+    basalt_ldmatrix4(r[0], r[1], r[2], r[3], p);
+#else
     const unsigned s = (unsigned) __cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+#endif
 }
 __device__ __forceinline__ void ldsm_x4_t(uint32_t (&r)[4], const void* p) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+    basalt_ldmatrix4(r[0], r[1], r[2], r[3], p);
+#else
     const unsigned s = (unsigned) __cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+#endif
 }
 __device__ __forceinline__ float v_ex2(float x) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): ex2.approx -> exp2f.
+    return exp2f(x);
+#else
     float y;
     asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
     return y;
+#endif
 }
 // eight INT8 codes times their fp16 group scale, as eight fp16 (NInfer's sparse_gqa_expand): offset-binary bytes become
 // the exact halves 1024 + (code + 128), minus 1152 the code, then one rounding of the product

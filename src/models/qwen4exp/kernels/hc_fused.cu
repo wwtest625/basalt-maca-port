@@ -1,3 +1,42 @@
+// src/models/qwen4exp/kernels/hc_fused.cu - MACA port: host entry points.
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): the hyper-connection fused read (CUtensorMap/TMA descriptors + mma.sync + __dp4a)
+// is unavailable on MACA.  These compile-through stubs keep the declared API linkable with no computation;
+// the model must not use the fused HC path until Phase 4 replaces it with mcBLASLt/MATLASS.  The original
+// CUDA implementation is preserved verbatim in the #else branch below.
+#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include <cstddef>
+#include <cstdint>
+namespace basalt::kernels {
+
+bool hc8_enabled() { return false; }
+bool hc8_only() { return false; }
+bool hc_fused_q8_rows_ok() { return false; }
+unsigned hc_fused_pub_arrivals() { return 0; }
+void hc8_prepare(const uint16_t*, int, int) {}
+const void* hc8_register(const uint16_t*, int, int, int8_t** q, uint16_t** s) {
+    if (q) *q = nullptr;
+    if (s) *s = nullptr;
+    return nullptr;
+}
+bool hc8_lookup(const void*, const int8_t** q, const uint16_t** s, size_t* bytes) {
+    if (q) *q = nullptr;
+    if (s) *s = nullptr;
+    if (bytes) *bytes = 0;
+    return false;
+}
+size_t hc8_bytes() { return 0; }
+const void* hc8_adopt(const uint16_t*, int, int) { return nullptr; }
+bool hc8_view(const void*, Hc8View& v) { v = Hc8View{}; return false; }
+void hc8_dequant_bf16(const Hc8View&, int64_t, int64_t, uint16_t*, void*) {}
+void hc_fused_init() {}
+bool hc_fused_supported() { return false; }
+void hc_fused_read(const HcFusedArgs&, void*) {}
+void hc_fused_set_debug(unsigned long long*) {}
+void hc_test_hold_sms(int, int*, int*, void*) {}
+
+}  // namespace basalt::kernels
+#else  // !USE_MACA
 // src/models/qwen4exp/kernels/hc_fused.cu - see include/basalt/models/qwen4exp/kernels/hc_fused.hpp.
 //
 // Built WITHOUT fast math, like fused_gr.cu, so the hc arithmetic below is fused_gr.cu's expressions compiled the
@@ -2208,3 +2247,5 @@ void hc_test_hold_sms(int k, int* go, int* started, void* stream) {
 
 #endif
 }  // namespace basalt::kernels
+
+#endif  // USE_MACA

@@ -38,6 +38,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include "basalt/ggml/ggml.h"
 
@@ -130,33 +131,76 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store; no async pipeline.
+    basalt_cp16(dst, src);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src));
+#endif
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_commit() {
+#ifdef USE_MACA
+    basalt_cp_commit();
+#else
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void pf_l2(const void* p) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
+    (void) p;
+#else
+    asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p));
+#endif
+}
+template <int N> __device__ __forceinline__ void cp_wait() {
+#ifdef USE_MACA
+    basalt_cp_wait();
+#else
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
 // d = MAGIC + A (16 x 32 s8, row) * B (32 x 8 s8, col): the int32 dot with the magic bias already added (the C
 // operand), so as_float(d) - 1.5 * 2^23 is the dot as a float
 __device__ __forceinline__ void mma32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar s8 MMA fallback with the MAGIC bias; replace with mcBLAS/MATLASS.
+    const unsigned bw[2] = {b0, b1};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) d[i] = MAGIC + basalt_dot_s8_s8_word(a[i], bw[i >> 1]);
+#else
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(MAGIC));
+#endif
 }
 // the same at m16n8k16 (A 16 x 16, B 16 x 8)
 __device__ __forceinline__ void mma16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar s8 MMA fallback with the MAGIC bias; replace with mcBLAS/MATLASS.
+    const unsigned aw[2] = {a0, a1};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) d[i] = MAGIC + basalt_dot_s8_s8_word(aw[i & 1], b0);
+#else
     asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(b0), "r"(MAGIC));
+#endif
 }
 __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF; }
 // four 8 x 16-byte matrices, row addresses from lanes 0-7, 8-15, 16-23, 24-31: lane (g, t) gets bytes 4t..4t+3 of row g
 // of each - an mma fragment
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+    basalt_ldmatrix4(r[0], r[1], r[2], r[3], p);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((unsigned) __cvta_generic_to_shared(p))
                  : "memory");
+#endif
 }
 
 // ---- the load stage: a 32-value sub-block's bytes into registers, then int8 and scales
@@ -300,8 +344,13 @@ template <int T> __device__ __forceinline__ const void* grid_src() {
 
 // ---- v2's helpers
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store; no async pipeline.
+    basalt_cp4(dst, src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src));
+#endif
 }
 // 32 bits at an even offset of shared memory
 __device__ __forceinline__ uint32_t lds32_2a(const uint8_t* sm, uint32_t off) {

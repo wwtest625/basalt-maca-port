@@ -1,4 +1,5 @@
 #include <vector>
+#include "basalt/maca/maca_compat.cuh"
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -62,17 +63,31 @@ constexpr int TH_BM = 64, TH_BN = 32, TH_BK = 64, TH_ST = 3;
 constexpr int TH_SMEM = TH_ST * (TH_BM + TH_BN) * TH_BK * 2;
 __device__ __forceinline__ int th_at(int row, int ch) { return row * TH_BK + ((ch ^ (row & 7)) << 3); }
 __device__ __forceinline__ void th_cp16(void* smem, const void* gmem, bool valid) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store; no async pipeline.
+    if (valid) basalt_cp16(smem, gmem);
+#else
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#endif
 }
 __device__ __forceinline__ void th_ldsm4(uint32_t (&r)[4], const void* smem) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+    basalt_ldmatrix4(r[0], r[1], r[2], r[3], smem);
+#else
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(sa));
+#endif
 }
 template <bool F16>
 __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar f16/bf16 MMA fallback; replace with MATLASS/mcBLAS.
+    basalt_mma_f16(d, a, b0, b1);
+#else
     if constexpr (F16)
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                      "{%0,%1,%2,%3};\n"
@@ -83,6 +98,7 @@ __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], ui
                      "{%0,%1,%2,%3};\n"
                      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 // up to three weight matrices over the same X in one launch: segment s covers x-tiles [tile0[s], tile0[s + 1])
 struct ThinSegs {
@@ -120,20 +136,36 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
             const bool ok = n0 + row < N;
             th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), W + (ok ? (int64_t) (n0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
         }
+#ifdef USE_MACA
+        basalt_cp_commit();  // TODO(MACA-ACCURACY): cp.async commit -> block barrier.
+#else
         asm volatile("cp.async.commit_group;\n" ::);
+#endif
     };
     float acc[4][4] = {};
 #pragma unroll
     for (int s = 0; s < TH_ST - 1; ++s) {
         if (s < KT) load(s, s);
+#ifdef USE_MACA
+        else basalt_cp_commit();  // TODO(MACA-ACCURACY): cp.async commit -> block barrier.
+#else
         else asm volatile("cp.async.commit_group;\n" ::);
+#endif
     }
 #pragma unroll 1
     for (int kt = 0; kt < KT; ++kt) {
+#ifdef USE_MACA
+        basalt_cp_wait();  // TODO(MACA-ACCURACY): cp.async wait -> block barrier.
+#else
         asm volatile("cp.async.wait_group %0;\n" ::"n"(TH_ST - 2));
+#endif
         __syncthreads();
         if (kt + TH_ST - 1 < KT) load((kt + TH_ST - 1) % TH_ST, kt + TH_ST - 1);
+#ifdef USE_MACA
+        else basalt_cp_commit();  // TODO(MACA-ACCURACY): cp.async commit -> block barrier.
+#else
         else asm volatile("cp.async.commit_group;\n" ::);
+#endif
         const uint16_t* a_s = As + (kt % TH_ST) * TH_BM * TH_BK;
         const uint16_t* b_s = Bs + (kt % TH_ST) * TH_BN * TH_BK;
 #pragma unroll

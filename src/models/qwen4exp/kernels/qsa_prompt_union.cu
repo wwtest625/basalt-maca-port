@@ -15,6 +15,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <atomic>
 #include <cmath>
@@ -85,39 +86,91 @@ __device__ __forceinline__ void rowq_emit(const RowQ& rq, const uint16_t* o16, i
 __device__ __forceinline__ int swz(int row, int col) { return col ^ ((row & 7) << 3); }   // halves
 __device__ __forceinline__ unsigned saddr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store; no async pipeline.
+    basalt_cp16(dst, src);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(saddr(dst)), "l"(src));
+#endif
 }
 __device__ __forceinline__ void cp8(void* dst, const void* src) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store; no async pipeline.
+    basalt_cp8(dst, src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(saddr(dst)), "l"(src));
+#endif
 }
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store; no async pipeline.
+    basalt_cp4(dst, src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(saddr(dst)), "l"(src));
+#endif
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_commit() {
+#ifdef USE_MACA
+    basalt_cp_commit();
+#else
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void cp_wait0() {
+#ifdef USE_MACA
+    basalt_cp_wait();
+#else
+    asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+}
 __device__ __forceinline__ void ldsm_x2(unsigned& a, unsigned& b, unsigned addr) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+    basalt_ldmatrix2(a, b, reinterpret_cast<const void*>((uintptr_t) addr));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(a), "=r"(b) : "r"(addr));
+#endif
 }
 __device__ __forceinline__ void ldsm_x4(unsigned* r, unsigned addr) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+    basalt_ldmatrix4(r[0], r[1], r[2], r[3], reinterpret_cast<const void*>((uintptr_t) addr));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(addr));
+#endif
 }
 __device__ __forceinline__ void ldsm_x4_t(unsigned* r, unsigned addr) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+    basalt_ldmatrix4(r[0], r[1], r[2], r[3], reinterpret_cast<const void*>((uintptr_t) addr));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(addr));
+#endif
 }
 __device__ __forceinline__ void mma(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar f16 MMA fallback; replace with MATLASS/mcBLAS.
+    basalt_mma_f16(c, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ float ex2(float x) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): ex2.approx -> exp2f.
+    return exp2f(x);
+#else
     float y;
     asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
     return y;
+#endif
 }
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     __half2 h = __floats2half2_rn(lo, hi);
@@ -610,12 +663,17 @@ __global__ void __launch_bounds__(256, 2)
     // barrier), never the CTA. Both warps hold the pair's rows (lane L: key L%16), so no rows go through shared memory.
     // immediate barrier ids: a register id makes the compiler reserve all sixteen, one CTA an SM
     const auto pair_sync = [&]() {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): named 64-thread barriers -> block barrier (all four pairs sync together).
+        __syncthreads();
+#else
         switch (seq) {
             case 0: asm volatile("bar.sync 1, 64;\n" ::: "memory"); break;
             case 1: asm volatile("bar.sync 2, 64;\n" ::: "memory"); break;
             case 2: asm volatile("bar.sync 3, 64;\n" ::: "memory"); break;
             default: asm volatile("bar.sync 4, 64;\n" ::: "memory"); break;
         }
+#endif
     };
     const int first_key = seq * 16;
     // the stage's rows: the cell, then the page table (dependent loads), then the row. Each step is issued a stage

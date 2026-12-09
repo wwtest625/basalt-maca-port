@@ -11,9 +11,30 @@ __device__ __forceinline__ float warp_sum(float value) {
     return value;
 }
 // IEEE single-precision operations without flush-to-zero, as a file built without fast math emits them
-__device__ __forceinline__ float abs_ieee(float x) { float y; asm("abs.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
-__device__ __forceinline__ float max_ieee(float a, float b) { float y; asm("max.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
-__device__ __forceinline__ float div_ieee(float a, float b) { float y; asm("div.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
+__device__ __forceinline__ float abs_ieee(float x) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): abs.f32 -> fabsf.
+    return fabsf(x);
+#else
+    float y; asm("abs.f32 %0, %1;" : "=f"(y) : "f"(x)); return y;
+#endif
+}
+__device__ __forceinline__ float max_ieee(float a, float b) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): max.f32 -> fmaxf.
+    return fmaxf(a, b);
+#else
+    float y; asm("max.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y;
+#endif
+}
+__device__ __forceinline__ float div_ieee(float a, float b) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): div.rn.f32 -> exact division.
+    return a / b;
+#else
+    float y; asm("div.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y;
+#endif
+}
 
 // native_qsa.cu's norm<256> for one row of n_cols <= 256 (thread d holds column d, x = 0 past n_cols): the scale
 __device__ __forceinline__ float norm_scale256(float x, int d, int n_cols, float epsilon, float* sums) {

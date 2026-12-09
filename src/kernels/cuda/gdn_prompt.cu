@@ -227,6 +227,11 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
         sm.control[j].suffix[i] = ex2((last - g) * kLog2E);
     }
     __syncthreads();
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): the direct delta-rule kernel (maca_gdn_delta_kernel) needs only the
+    // L2-normalized q/k in QkChunk and the raw gate/beta arrays.  No WY solve / gram / mma_bf16;
+    // Control.solve / Control.mqk are unused on this path and stay zero.
+#else
     // K K^T (warp 0) and Q K^T (warp 1) from the BF16 q/k the recurrence reads
     if (tid < 64) {
         const __nv_bfloat16* a = tid < 32 ? sm.qk.k : sm.qk.q;
@@ -280,6 +285,8 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
         const int j = e / (CK * CK), r = (e / CK) % CK, c = e % CK;
         sm.control[j].solve[fragment_index(r, c)] = sm.inv[j][square_index(r, c)] * sm.beta[j][c];
     }
+    __syncthreads();
+#endif  // USE_MACA
     __syncthreads();
     const int chunks = (T + CK - 1) / CK;
     constexpr int CW = (int) (sizeof(Control) / 16);
@@ -775,6 +782,55 @@ uint64_t gdn_work_bytes(int64_t T, int v_heads) {
     return (uint64_t) chunks * (HK * sizeof(QkChunk) + (uint64_t) v_heads * sizeof(Control));
 }
 
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): exact, self-contained GDN delta-rule recurrence for libkernels.a.
+// One block per value head; 128 threads own the 128 state columns j.  Tokens run in strict order:
+//   st *= exp(gate[t,h]); sk = sum_i st[i]*k[t,i]; d = (v[t,j] - sk)*beta[t,h];
+//   st[i] += k[t,i]*d;   y[t,h,j] = (sum_i st[i]*q[t,i]) / sqrt(128)
+// q/k are the prepare kernel's BF16 L2-normalized rows; v uses the same 4-tap conv_silu as the
+// original consumer.  No mma.sync / ldmatrix / WY solve / fragment reverse-engineering.
+template <class In, int HV>
+__global__ void maca_gdn_delta_kernel(float* __restrict__ state, const float* __restrict__ history,
+                                      const In* __restrict__ qkv, const float* __restrict__ conv_w,
+                                      const QkChunk* __restrict__ qk, const float* __restrict__ gate,
+                                      const float* __restrict__ beta, __nv_bfloat16* __restrict__ y, int T) {
+    const int head = blockIdx.x, j = threadIdx.x;
+    const int kh = head / (HV / HK);
+    const int chunks = (T + CK - 1) / CK;
+    const size_t rs = (size_t) HK * HV * S;
+    const int C = conv_channels<HV>();
+    const int ch = 2 * HK * S + head * S + j;
+    const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
+    const float w[4] = {wv.x, wv.y, wv.z, wv.w};
+    float x0 = history[ch * 3], x1 = history[ch * 3 + 1], x2 = history[ch * 3 + 2];
+    float st[S];
+    for (int i = 0; i < S; ++i) st[i] = state[(size_t) kh * rs + (size_t) head * S + i];
+    const float out_scale = rsqrtf((float) S);
+    for (int t = 0; t < T; ++t) {
+        const int chunk = t / CK, local = t % CK;
+        const QkChunk& Q = qk[(size_t) kh * chunks + chunk];
+        const float x = ld1(qkv + (int64_t) t * C + ch);
+        const float v = conv_silu<__nv_bfloat16>(x0, x1, x2, x, w);
+        x0 = x1; x1 = x2; x2 = x;
+        const float dec = expf(gate[(int64_t) t * HV + head]);
+        float sk = 0.0f, o = 0.0f;
+        for (int i = 0; i < S; ++i) {
+            st[i] *= dec;
+            const float kk = __bfloat162float(Q.k[local * S + i]);
+            sk = fmaf(st[i], kk, sk);
+        }
+        const float d = (v - sk) * beta[(int64_t) t * HV + head];
+        for (int i = 0; i < S; ++i) {
+            const float kk = __bfloat162float(Q.k[local * S + i]);
+            st[i] = fmaf(kk, d, st[i]);
+            o = fmaf(st[i], __bfloat162float(Q.q[local * S + i]), o);
+        }
+        y[(int64_t) t * HV * S + head * S + j] = __float2bfloat16_rn(o * out_scale);
+    }
+    for (int i = 0; i < S; ++i) state[(size_t) kh * rs + (size_t) head * S + i] = st[i];
+}
+#endif  // USE_MACA
+
 namespace {
 template <class In, int HV>
 void recurrence_impl(float* state, float* history, const In* qkv, const float* conv_w, const float* gate,
@@ -798,12 +854,18 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
             cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
             sms[dev].store(n, std::memory_order_relaxed);
         }
+#ifdef USE_MACA
+        (void) n;
+        maca_gdn_delta_kernel<In, HV><<<(unsigned) HV, 128, 0, s>>>(
+            state, history, qkv, conv_w, qk, gate, beta, y, (int) T);
+#else
         switch (pick_stripe(HV, n)) {
         case 8: launch_chunk<In, HV, 8>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;
         case 16: launch_chunk<In, HV, 16>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;
         case 32: launch_chunk<In, HV, 32>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;
         default: launch_chunk<In, HV, 64>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;
         }
+#endif
         // the history after the chunk, once both kernels have read the one before it
         gdn_conv_hist_kernel<In, HV><<<C / 128, 128, 0, s>>>(history, qkv, T);
         constexpr unsigned NT = kNormWarps * 32;

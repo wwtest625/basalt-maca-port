@@ -2033,8 +2033,8 @@ __global__ void maca_prompt_attn_kernel(const float* __restrict__ q, const uint1
     const float qv = q[(t * n_head + h) * HD + d];
     float m = -INFINITY, l = 0.0f, acc = 0.0f;
     __shared__ float sm[256];
-    const int64_t hi = pos0 + T;
-    for (int64_t ce = pos0; ce < hi; ++ce) {
+    // TODO(MACA-ACCURACY): causal prompt window includes history [0, pos0) up to this token.
+    for (int64_t ce = 0; ce <= pos0 + t; ++ce) {
         float k = 0.0f;
         if (q8.k) {
             const int8_t* kb = kv_head((const int8_t*) q8.k, q8.cs, ce, n_kv, kvh, HD);

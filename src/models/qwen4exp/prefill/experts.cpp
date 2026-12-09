@@ -10,6 +10,21 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::execute() {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): bypass fused MoE / NVFP4 paths (fake MMA / FP4 stubs) and take the
+    // exact grouped fp16 path through Gemm::f16 backed by real mcBLAS.
+    Group group(*this);
+    if (!group.execute()) {
+        if (cpu_fut.valid()) (void) cpu_fut.get();
+        if (peer_now) {
+            std::string jerr;
+            (void) ppc->share->join(m.cs, jerr);
+            peer_now = false;
+        }
+        return false;
+    }
+    return finish();
+#else
     if (fused_l) {
         if (!fused()) return false;
     } else if (fp4_fused_l) {
@@ -27,6 +42,7 @@ bool Prefill::Run::Chunk::Experts::execute() {
         }
     }
     return finish();
+#endif
 }
 
 bool Prefill::Run::Chunk::Experts::Group::execute() {
@@ -42,9 +58,14 @@ bool Prefill::Run::Chunk::Experts::Group::execute() {
 // expert) is released once the blob is read
 bool Prefill::Run::Chunk::Experts::Group::compute(size_t j, const uint8_t* blob_dev, int slot) {
     core::progress_beat();   // a layer is its experts: one landing is progress, so a drive-bound layer is not a stall
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): no NVFP4 / MMQ pseudo-MMA paths on MACA; exact fp16 via mcBLAS.
+    return compute_fp16(j, blob_dev, slot);
+#else
     if (fp4_l) return compute_fp4(j, blob_dev, slot);
     if (use_mmq) return compute_mmq(j, blob_dev, slot);
     return compute_fp16(j, blob_dev, slot);
+#endif
 }
 
 }  // namespace basalt::prefill

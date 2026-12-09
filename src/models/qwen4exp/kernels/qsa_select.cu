@@ -1231,6 +1231,11 @@ namespace {
 // This card runs block_scores_tc_kernel: TF32 MMA needs a recent card (an older one keeps the warp kernel), and the
 // kernel's shared memory is opted in per device (a layer split runs it on several).
 bool tc_device_ok() {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): the TF32 MMA score kernel uses scalar pseudo-MMA on MACA; report it
+    // unavailable so qsa.cpp takes the exact FP32 qsa_block_scores / top-k path.
+    return false;
+#else
     static std::atomic<int> cc_major[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
@@ -1257,6 +1262,7 @@ bool tc_device_ok() {
         }
     }
     return true;
+#endif
 }
 }  // namespace
 

@@ -1245,8 +1245,15 @@ template <bool SEG> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t
 }  // namespace
 
 bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): the tensor-core QSA decode kernel uses scalar pseudo-MMA on MACA;
+    // report unsupported so callers take the exact FP32 attention path.
+    (void) pools; (void) s;
+    return false;
+#else
     return s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv && kv_mode_of(pools) >= 0 &&
            pools.page_table != nullptr;
+#endif
 }
 
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,

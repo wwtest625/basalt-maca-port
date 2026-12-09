@@ -123,8 +123,8 @@ bool Verifier::pl_commit_opt(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     stage_commit(n_keep);
-#ifdef USE_MACA
     cudaError_t le = cudaSuccess;
+#ifdef USE_MACA
     if (!maca_graph_enabled()) {
         if (!record_commit_eager(cs_, err)) return false;
     } else

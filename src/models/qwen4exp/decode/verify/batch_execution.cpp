@@ -151,8 +151,8 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
-#ifdef USE_MACA
     cudaError_t le = cudaSuccess;
+#ifdef USE_MACA
     if (!maca_graph_enabled()) {
         std::string rerr;
         batch_rec_ = true;
@@ -289,8 +289,8 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     order_after_commit();
-#ifdef USE_MACA
     cudaError_t le = cudaSuccess;
+#ifdef USE_MACA
     if (!maca_graph_enabled()) {
         if (!record_commit_batch_eager(last_t_, cs_, err)) return false;
     } else

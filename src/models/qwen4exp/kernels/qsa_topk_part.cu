@@ -12,6 +12,7 @@
 // first leaves each group of FAN lists its K best (and again past FAN groups), so the context's depth adds levels and
 // never another kernel. The kept blocks' cells go out in ascending order.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/maca/maca_compat.cuh"
 #include "basalt/log.hpp"
 
 #include <cub/block/block_scan.cuh>
@@ -94,8 +95,12 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
 #pragma unroll
     for (int j = 0; j < Items; ++j)
         if (keys[j]) difference |= keys[j] ^ anchor;
-    const unsigned low = __reduce_or_sync(0xffffffffu, (unsigned) difference);
-    const unsigned high = __reduce_or_sync(0xffffffffu, (unsigned) (difference >> 32));
+    unsigned low = (unsigned) difference;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) low |= basalt_shfl_xor(low, o, 32);
+    unsigned high = (unsigned) (difference >> 32);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) high |= basalt_shfl_xor(high, o, 32);
     __syncthreads();
     if (tid % 32 == 0) {
         s.temp.differences[tid / 32] = low;
@@ -103,8 +108,10 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
     }
     __syncthreads();
     if (tid < 32) {
-        const unsigned lo = __reduce_or_sync(0xffffffffu, tid < 8 ? s.temp.differences[tid] : 0u);
-        const unsigned hi = __reduce_or_sync(0xffffffffu, tid < 8 ? s.temp.differences[8 + tid] : 0u);
+        unsigned lo = tid < 8 ? s.temp.differences[tid] : 0u;
+        unsigned hi = tid < 8 ? s.temp.differences[8 + tid] : 0u;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) { lo |= basalt_shfl_xor(lo, o, 32); hi |= basalt_shfl_xor(hi, o, 32); }
         if (tid == 0) {
             s.shift = ((hi ? 63 - __clz(hi) : 31 - __clz(lo)) / Bits) * Bits;
             s.mask = s.shift >= 64 - Bits ? 0 : (~uint64_t(0) << (s.shift + Bits));

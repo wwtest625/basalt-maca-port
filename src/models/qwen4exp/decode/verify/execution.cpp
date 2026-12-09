@@ -170,8 +170,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
-#ifdef USE_MACA
     cudaError_t le = cudaSuccess;
+#ifdef USE_MACA
     if (!maca_graph_enabled()) {
         std::string rerr;
         const bool ok = record_window(T, cs_, rerr);

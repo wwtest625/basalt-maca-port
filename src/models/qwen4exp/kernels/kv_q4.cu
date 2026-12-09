@@ -1,6 +1,7 @@
 // src/models/qwen4exp/kernels/kv_q4.cu - see include/basalt/models/qwen4exp/kernels/kv_q4.hpp. Q4_0 KV with Walsh-Hadamard rotation
 // (with KV-streaming integration and a deterministic group maximum).
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/maca/maca_compat.cuh"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -55,15 +56,15 @@ __device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
     float amax = fabsf(x), mval = x;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
-        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
+        const float a = basalt_shfl_xor(amax, o, 32);
+        const float v = basalt_shfl_xor(mval, o, 32);
         if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
     }
     const float d = mval / -8.0f;
     const float id = d != 0.0f ? 1.0f / d : 0.0f;
     int q = __float2int_rz(x * id + 8.5f);
     const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
-    const uint8_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    const uint8_t qhi = (uint8_t) basalt_shfl_down((int) qc, 16, 32);
     byte = (uint8_t) (qc | (qhi << 4));
     (void) lane;
     return f16_from_f32(d);
@@ -76,9 +77,9 @@ __device__ __forceinline__ uint16_t fp4_group(float x, int lane, uint8_t& byte) 
     const uint32_t sc_byte = kv4_group_scale(amax);
     const float s = kv4_e4m3_value(sc_byte);
     const uint32_t qc = kv4_group_code(x, s);
-    const uint32_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    const uint32_t qhi = basalt_shfl_down(qc, 16, 32);
     byte = (uint8_t) (qc | (qhi << 4));
-    const uint32_t d1 = __shfl_down_sync(0xffffffffu, sc_byte, 16);
+    const uint32_t d1 = basalt_shfl_down(sc_byte, 16, 32);
     (void) lane;
     return (uint16_t) (sc_byte | (d1 << 8));
 }

@@ -327,8 +327,8 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         if (!go_recorded) cudaEventRecord(ev_commit_go_, cs_);
         cudaStreamWaitEvent(cm_, ev_commit_go_, 0);
         decode_events().record(DecodeEvents::kCommitPre, cm_);
-#ifdef USE_MACA
         cudaError_t le = cudaSuccess;
+#ifdef USE_MACA
         if (!maca_graph_enabled()) {
             if (!record_commit_eager(cm_, err)) return false;
         } else

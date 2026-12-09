@@ -11,6 +11,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
+#include "basalt/kernels/dp4a.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -25,7 +27,7 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+#if !defined(USE_MACA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
 #error "the MMQ kernels are built for compute capability 8.9 (an Ada peer) and 12.0 only"
 #endif
 
@@ -73,7 +75,7 @@ static constexpr __device__ int ggml_cuda_get_max_cpy_bytes() {
 }
 
 static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) {
-    return __dp4a(a, b, c);
+    return DP4A(a, b, c);
 }
 
 // Programmatic dependent launch: a kernel waits for its predecessor, or signals that the next may start.

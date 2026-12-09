@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <atomic>
 #include <cstdlib>
@@ -40,17 +41,44 @@ size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) 
 
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS.
+    basalt_ldmatrix4(r0, r1, r2, r3, reinterpret_cast<const void*>((uintptr_t) addr));
+    #else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+    #endif
 }
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store.
+    basalt_cp16(dst, src);
+    #else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem_addr(dst)), "l"(src));
+    #endif
 }
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store.
+    basalt_cp16(dst, src);
+    #else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
+    #endif
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_commit() {
+#ifdef USE_MACA
+    basalt_cp_commit();
+#else
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template <int N> __device__ __forceinline__ void cp_wait() {
+#ifdef USE_MACA
+    basalt_cp_wait();
+#else
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
 template <int KS>
@@ -58,11 +86,21 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                                           unsigned sfb) {
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar bf16 MMA fallback; replace with MATLASS/mcBLAS.
+    { const unsigned aw[4] = {a[0], a[1], a[2], a[3]}; const unsigned bw[2] = {b0, b1};
+      c[0] += basalt_dot_f16_word(aw[0], bw[0]);
+      c[1] += basalt_dot_f16_word(aw[1], bw[0]);
+      c[2] += basalt_dot_f16_word(aw[2], bw[1]);
+      c[3] += basalt_dot_f16_word(aw[3], bw[1]);
+    }
+    #else
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+    #endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -85,16 +123,41 @@ __global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, in
 
 __device__ __forceinline__ float fast_tanh(float x) {
     float r;
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): tanh.approx -> tanhf.
+    r = tanhf(x);
+    #else
     asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    #endif
     return r;
 }
 
 __device__ __forceinline__ float fast_sigmoid(float x) {
     float t, e, d, r;
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): mul.rn.ftz -> plain multiply.
+    t = x * 0.014f;
+    #else
     asm("mul.rn.ftz.f32 %0, %1, 0fBFB8AA3B;" : "=f"(t) : "f"(x));
+    #endif
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): ex2.approx -> exp2f.
+    e = exp2f(t);
+    #else
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(t));
+    #endif
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): add.rn.ftz -> plain add.
+    d = e + 1.0f;
+    #else
     asm("add.rn.ftz.f32 %0, %1, 0f3F800000;" : "=f"(d) : "f"(e));
+    #endif
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): rcp.approx -> 1.0f/x.
+    r = 1.0f / d;
+    #else
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
+    #endif
     return r;
 }
 
@@ -127,7 +190,7 @@ __global__ void quantize_mxfp8_kernel(const T* __restrict__ x, int64_t rows, int
 
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
-    for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+    for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, basalt_shfl_xor(amax, m, 32));
 
     uint8_t sb = 0u;
     float inv = 0.0f;
@@ -145,10 +208,10 @@ __global__ void quantize_mxfp8_kernel(const T* __restrict__ x, int64_t rows, int
     const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
     *reinterpret_cast<uint32_t*>(codes + r * cols + col) = (uint32_t) p0 | ((uint32_t) p1 << 16);
 
-    const uint32_t s0 = __shfl_sync(0xffffffffu, (uint32_t) sb, 0);
-    const uint32_t s1 = __shfl_sync(0xffffffffu, (uint32_t) sb, 8);
-    const uint32_t s2 = __shfl_sync(0xffffffffu, (uint32_t) sb, 16);
-    const uint32_t s3 = __shfl_sync(0xffffffffu, (uint32_t) sb, 24);
+    const uint32_t s0 = basalt_shfl((uint32_t) sb, 0, 32);
+    const uint32_t s1 = basalt_shfl((uint32_t) sb, 8, 32);
+    const uint32_t s2 = basalt_shfl((uint32_t) sb, 16, 32);
+    const uint32_t s3 = basalt_shfl((uint32_t) sb, 24, 32);
     if (lane == 0) {
         *reinterpret_cast<uint32_t*>(scales + r * (cols >> 5) + (g << 2)) =
             s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);

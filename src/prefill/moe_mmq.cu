@@ -1,3 +1,4 @@
+#include "basalt/maca/maca_compat.cuh"
 // src/prefill/moe_mmq.cu - see include/basalt/prefill/moe_mmq.hpp.  llama.cpp's MMQ (ggml-cuda, MIT) lives in
 // src/prefill/mmq/; mmq_host.cu supplies the host symbols it references.
 #include "basalt/prefill/moe_mmq.hpp"

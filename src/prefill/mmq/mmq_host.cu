@@ -1,3 +1,4 @@
+#include "basalt/maca/maca_compat.cuh"
 // The host side of the MMQ kernels: error reporting, the properties of each device and the cache of scratch buffers
 // that the stream-k fixup of a launch takes from, and the explicit load of a kernel.
 #include "mmq_common.cuh"
@@ -28,11 +29,16 @@ void ggml_cuda_func_load(const void * symbol) {
     static const Load load = [] {
         void * p = nullptr;
         cudaDriverEntryPointQueryResult q{};
+        #ifdef USE_MACA
+        // TODO(MACA-ACCURACY): driver entry-point query unavailable on MACA.
+        return (Load) nullptr;
+#else
         if (cudaGetDriverEntryPointByVersion("cuFuncLoad", &p, 12040, cudaEnableDefault, &q) != cudaSuccess ||
             q != cudaDriverEntryPointSuccess) {
             (void) cudaGetLastError();
             p = nullptr;
         }
+#endif
         return (Load) p;
     }();
     cudaFunction_t f = nullptr;

@@ -1,3 +1,4 @@
+#include "basalt/maca/maca_compat.cuh"
 // SPDX-License-Identifier: MIT
 // IEEE-expf fused SwiGLU + block_q8_1_mmq quantization (compiled without -use_fast_math so expf and division match
 // standalone IEEE SwiGLU bit-for-bit, while using __fdividef for the q8_1 scale to match quantize_mmq_q8_1 bit-for-bit).
@@ -76,7 +77,7 @@ static __global__ void swiglu_clamped_quantize_exact_mmq_q8_1(
 
 #pragma unroll
     for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        amax = fmaxf(amax, basalt_shfl_xor(amax, offset, WARP_SIZE));
     }
 
     float d = 0.0f;
@@ -101,7 +102,7 @@ static __global__ void swiglu_clamped_quantize_exact_mmq_q8_1(
         int isum = (int) q.x + (int) q.y + (int) q.z + (int) q.w;
 #pragma unroll
         for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
-            isum += __shfl_xor_sync(0xFFFFFFFF, isum, offset, WARP_SIZE);
+            isum += basalt_shfl_xor(isum, offset, WARP_SIZE);
         }
         sum = d * (float) isum;
     }

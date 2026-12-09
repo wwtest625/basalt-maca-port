@@ -15,6 +15,29 @@
 #endif
 
 #ifdef USE_MACA
+// TODO(MACA-ACCURACY): CUDA driver TMA descriptor types are unavailable on MACA.  These are
+// compile-through shims; tensor-map descriptor creation and TMA loads must be replaced with
+// mcBLAS/MATLASS or ordinary loads before GPU deployment.
+// Minimal driver-API shims.  cu-bridge already supplies CUresult/cuuint*_t, so only add
+// what is missing; CUtensorMap itself is null on the MACA toolchain.
+struct CUtensorMap { alignas(64) unsigned char opaque[128]; };
+#define __grid_constant__
+using CUtensorMapDataType = int;
+using CUtensorMapInterleave = int;
+using CUtensorMapSwizzle = int;
+using CUtensorMapL2promotion = int;
+using CUtensorMapFloatOOBfill = int;
+#define CU_TENSOR_MAP_DATA_TYPE_UINT8 0
+#define CU_TENSOR_MAP_DATA_TYPE_UINT16 1
+#define CU_TENSOR_MAP_INTERLEAVE_NONE 0
+#define CU_TENSOR_MAP_SWIZZLE_NONE 0
+#define CU_TENSOR_MAP_SWIZZLE_64B 1
+#define CU_TENSOR_MAP_SWIZZLE_128B 2
+#define CU_TENSOR_MAP_L2_PROMOTION_NONE 0
+#define CU_TENSOR_MAP_L2_PROMOTION_L2_128B 1
+#define CU_TENSOR_MAP_L2_PROMOTION_L2_256B 2
+#define CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE 0
+
 #define BASALT_WARP_SIZE 64
 #define BASALT_FULL_MASK 0xffffffffffffffffULL
 using basalt_lane_mask_t = uint64_t;
@@ -143,12 +166,14 @@ __device__ __forceinline__ int basalt_dot_u8_s8_word(unsigned a, unsigned b) {
 }
 
 // Generic m16n8k32 s8.s8.s32 shapes used across mmvq/iq/tile kernels: 4 A words x 2 B words -> 4 ints.
-__device__ __forceinline__ void basalt_mma_s8(int (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+template <typename C4, typename A4>
+__device__ __forceinline__ void basalt_mma_s8(C4 (&c)[4], const A4 (&a)[4], unsigned b0, unsigned b1) {
     const unsigned bw[2] = {b0, b1};
 #pragma unroll
     for (int i = 0; i < 4; ++i) c[i] += basalt_dot_s8_s8_word(a[i], bw[i >> 1]);
 }
-__device__ __forceinline__ void basalt_mma_u8s8(int (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+template <typename C4, typename A4>
+__device__ __forceinline__ void basalt_mma_u8s8(C4 (&c)[4], const A4 (&a)[4], unsigned b0, unsigned b1) {
     const unsigned bw[2] = {b0, b1};
 #pragma unroll
     for (int i = 0; i < 4; ++i) c[i] += basalt_dot_u8_s8_word(a[i], bw[i >> 1]);
@@ -161,18 +186,21 @@ __device__ __forceinline__ float basalt_dot_f16_word(unsigned a, unsigned b) {
     const float2 av = __half22float2(ah), bv = __half22float2(bh);
     return av.x * bv.x + av.y * bv.y;
 }
-__device__ __forceinline__ void basalt_mma_f16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+template <typename C4, typename A4>
+__device__ __forceinline__ void basalt_mma_f16(C4 (&c)[4], const A4 (&a)[4], unsigned b0, unsigned b1) {
     const unsigned bw[2] = {b0, b1};
 #pragma unroll
     for (int i = 0; i < 4; ++i) c[i] += basalt_dot_f16_word(a[i], bw[i >> 1]);
 }
 
 // ldmatrix-style shared reads: pack the first 4 half2 words of p into the output registers.
-__device__ __forceinline__ void basalt_ldmatrix2(unsigned& r0, unsigned& r1, const void* p) {
+template <typename R0, typename R1>
+__device__ __forceinline__ void basalt_ldmatrix2(R0& r0, R1& r1, const void* p) {
     r0 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p));
     r1 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 1);
 }
-__device__ __forceinline__ void basalt_ldmatrix4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+template <typename R0, typename R1, typename R2, typename R3>
+__device__ __forceinline__ void basalt_ldmatrix4(R0& r0, R1& r1, R2& r2, R3& r3, const void* p) {
     basalt_ldmatrix2(r0, r1, p);
     r2 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 2);
     r3 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 3);
@@ -190,5 +218,9 @@ __device__ __forceinline__ void basalt_cp4(void* dst, const void* src) {
 }
 __device__ __forceinline__ void basalt_cp_commit() { __syncthreads(); }
 __device__ __forceinline__ void basalt_cp_wait() { __syncthreads(); }
+
+// TODO(MACA-ACCURACY): FP8 e4m3x2 -> half2 conversion is not available on MACA; return 0.
+// Replace with a correct e4m3 decode (or MATLASS FP8 kernel) before GPU deployment.
+__device__ __forceinline__ unsigned basalt_fp8x2_to_half2(unsigned /*w*/) { return 0; }
 
 #endif  // USE_MACA

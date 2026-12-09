@@ -4,6 +4,8 @@
 // ggml/src/ggml-cuda/mmq-load-tiles.cuh.  Copyright (c) 2023-2026 The ggml authors.  MIT licence: see THIRD_PARTY_LICENSES.
 #pragma once
 
+#include "basalt/maca/maca_compat.cuh"
+
 #include "vecdotq.cuh"
 
 #include "mmq.cuh"

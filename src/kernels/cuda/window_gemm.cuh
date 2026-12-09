@@ -23,6 +23,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 namespace basalt::kernels::wgemm::detail {
 
@@ -71,36 +72,81 @@ template <int F, int P> __device__ __forceinline__ int swz(int r) {
 }
 
 template <int N> __device__ __forceinline__ void cp_async(void* smem, const void* gmem) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store.
+    if constexpr (N == 16) basalt_cp16(smem, gmem);
+    else if constexpr (N == 8) basalt_cp8(smem, gmem);
+    else basalt_cp4(smem, gmem);
+#else
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     if constexpr (N == 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
     else asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
+#endif
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_commit() {
+#ifdef USE_MACA
+    basalt_cp_commit();
+#else
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template <int N> __device__ __forceinline__ void cp_wait() {
+#ifdef USE_MACA
+    basalt_cp_wait();
+#else
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
 
 __device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                     unsigned b1) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar bf16 MMA fallback; replace with MATLASS/mcBLAS.
+    { const unsigned aw[4] = {a0, a1, a2, a3}; const unsigned bw[2] = {b0, b1};
+      d[0] += basalt_dot_f16_word(aw[0], bw[0]);
+      d[1] += basalt_dot_f16_word(aw[1], bw[0]);
+      d[2] += basalt_dot_f16_word(aw[2], bw[1]);
+      d[3] += basalt_dot_f16_word(aw[3], bw[1]);
+    }
+    #else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
                  "{%0, %1, %2, %3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    #endif
 }
 // two int8 (the low 16 bits of x, the low byte the lower half) as bf16x2, exact
 __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     const float f0 = __int_as_float(0x4B000000 | ((x ^ 0x80u) & 0xffu)) - 8388736.0f;
     const float f1 = __int_as_float(0x4B000000 | (((x >> 8) ^ 0x80u) & 0xffu)) - 8388736.0f;
     unsigned h;
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): bf16x2 RNE conversion in software.
+    { h = 0; }  // TODO(MACA-ACCURACY): bf16x2 conversion unavailable on MACA.
+    #else
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(f1), "f"(f0));
+    #endif
     return h;
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     unsigned d;
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): bf16x2 op unavailable on MACA; store 0.
+    d = 0;
+    #else
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+    #endif
     return d;
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     uint4 v;
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): non-caching load hint unavailable; plain load.
+    { const uint4 v_ = *reinterpret_cast<const uint4*>(p);
+      v.x = v_.x; v.y = v_.y; v.z = v_.z; v.w = v_.w; }
+    #else
     asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    #endif
     return v;
 }
 

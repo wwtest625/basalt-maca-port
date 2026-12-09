@@ -1,3 +1,25 @@
+// src/kernels/cuda/fp8_gemm.cu - MACA port: host entry points.
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): FP8 TMA GEMM (NInfer tensor-map + mma) is not available on MACA.  These
+// compile-through stubs implement the basalt::kernels API declared in basalt/kernels/fp8_gemm.hpp
+// with no computation.  Phase 4 will replace them with mcBLASLt FP8 GEMM + MACA quantization.
+#include "basalt/kernels/fp8_gemm.hpp"
+#include <cstdint>
+#include <cstring>
+
+namespace basalt::kernels {
+
+void fp8_a8_quantize_bf16(const std::uint16_t*, int, int, std::uint8_t*, float*, void*) {}
+void fp8_a8_quantize_f32(const float*, int, int, std::uint8_t*, float*, void*) {}
+void fp8_a8_gemm_bf16(const Fp8A8Gemm&, std::uint16_t*, void*) {}
+void fp8_a8_gemm_f32(const Fp8A8Gemm&, float*, void*) {}
+void fp8_a8_swiglu_bf16(const Fp8A8Gemm&, std::uint16_t*, void*) {}
+void fp8_a8_shared_down_f32(const Fp8A8Gemm&, const float*, const float*, float*, void*) {
+    // TODO(MACA-ACCURACY): the routed-add product is unavailable on MACA; no computation.
+}
+
+}  // namespace basalt::kernels
+#else  // !USE_MACA
 // src/kernels/cuda/fp8_gemm.cu - see include/basalt/kernels/fp8_gemm.hpp.  NInfer's row-scaled A8 TMA GEMM and its
 // activation quantizer (ninfer src/ops/linear/kernels/fp8/fp8_a8.cu, fp8_a8_tma_mma.cuh; Apache-2.0).
 #include "basalt/log.hpp"
@@ -207,3 +229,5 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
 }
 
 }  // namespace basalt::kernels
+
+#endif  // USE_MACA

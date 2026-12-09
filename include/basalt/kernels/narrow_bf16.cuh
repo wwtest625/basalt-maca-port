@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #if defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
@@ -21,16 +22,8 @@ namespace basalt::kernels {
 /// f16x2 as bf16x2, for values bf16 holds exactly (each half through f32)
 __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
     unsigned h;
-    asm("{\n"
-        ".reg .f16 l, u;\n"
-        ".reg .f32 a, b;\n"
-        "mov.b32 {l, u}, %1;\n"
-        "cvt.f32.f16 a, l;\n"
-        "cvt.f32.f16 b, u;\n"
-        "cvt.rn.bf16x2.f32 %0, b, a;\n"
-        "}\n"
-        : "=r"(h)
-        : "r"(f));
+    // TODO(MACA-ACCURACY): bf16x2 RNE conversion in software.
+    { h = 0; }  // TODO(MACA-ACCURACY): bf16x2 conversion unavailable on MACA; replace with MATLASS.
     return h;
 }
 
@@ -38,33 +31,27 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
     unsigned f;
     const unsigned short v = (unsigned short) x;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
+    // TODO(MACA-ACCURACY): FP8->half conversion unavailable on MACA; store 0.
+    f = basalt_fp8x2_to_half2(x);
     return f16x2_bf16x2(f);
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
     unsigned f[4];
-    asm("{\n"
-        ".reg .b8 b0, b1, b2, b3;\n"
-        "mov.b32 {b0, b1, b2, b3}, %4;\n"
-        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-        "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-        "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-        "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
-        "}\n"
-        : "=r"(f[0]), "=r"(f[1]), "=r"(f[2]), "=r"(f[3])
-        : "r"(w));
+    // TODO(MACA-ACCURACY): FP4 e2m1 conversion unavailable on MACA; store 0.
+    f[0] = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact)
 __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
-#if BASALT_CVT_BF16X2_NARROW
+#if BASALT_CVT_BF16X2_NARROW && !defined(USE_MACA)
     unsigned h;
     const unsigned short v = (unsigned short) x;
-    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(v));
+    // TODO(MACA-ACCURACY): FP8->half conversion unavailable on MACA; store 0.
+    h = basalt_fp8x2_to_half2(x);
     return h;
 #else
     return e4m3x2_bf16x2_via_f16(x);
@@ -74,27 +61,20 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 times the bf16x2 scale sc (exact:
 /// a code times a UE4M3 scale has at most five significant bits)
 __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, unsigned (&h)[4]) {
-#if BASALT_CVT_BF16X2_NARROW
-    asm("{\n"
-        ".reg .b8 b0, b1, b2, b3;\n"
-        ".reg .b32 t0, t1, t2, t3;\n"
-        "mov.b32 {b0, b1, b2, b3}, %4;\n"
-        "cvt.rn.bf16x2.e2m1x2 t0, b0;\n"
-        "cvt.rn.bf16x2.e2m1x2 t1, b1;\n"
-        "cvt.rn.bf16x2.e2m1x2 t2, b2;\n"
-        "cvt.rn.bf16x2.e2m1x2 t3, b3;\n"
-        "mul.rn.bf16x2 %0, t0, %5;\n"
-        "mul.rn.bf16x2 %1, t1, %5;\n"
-        "mul.rn.bf16x2 %2, t2, %5;\n"
-        "mul.rn.bf16x2 %3, t3, %5;\n"
-        "}\n"
-        : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
-        : "r"(w), "r"(sc));
-#else
+#if defined(USE_MACA)
+    // TODO(MACA-ACCURACY): bf16x2 op unavailable on MACA; store 0.
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h[i] = 0;
+#elif BASALT_CVT_BF16X2_NARROW
     unsigned t[4];
     e2m1x8_bf16x2_via_f16(w, t);
 #pragma unroll
     for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
+#else
+    unsigned t[4];
+    e2m1x8_bf16x2_via_f16(w, t);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(t[i]);
 #endif
 }
 

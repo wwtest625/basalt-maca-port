@@ -11,6 +11,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
+#include "basalt/kernels/dp4a.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -87,7 +89,7 @@ __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
         for (int a = 0; a < 4; ++a) {
             if (a & x) continue;
             const bool hi = (q & x) != 0;
-            const unsigned got = __shfl_xor_sync(0xffffffffu, hi ? w[a] : w[a | x], x);
+            const unsigned got = basalt_shfl_xor(hi ? w[a] : w[a | x], x, 32);
             if (hi) w[a] = got;
             else w[a | x] = got;
         }
@@ -112,40 +114,95 @@ using Tiny = Cfg<32, 128, 1, 4, 3>;     // a few dozen tokens (batch windows)
 
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS.
+    basalt_ldmatrix4(r0, r1, r2, r3, reinterpret_cast<const void*>((uintptr_t) a));
+    #else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+    #endif
 }
 __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): scalar MMA fallback; replace with mcBLAS/MATLASS.
+    { int d_[4] = {0,0,0,0}; basalt_mma_s8(d_, {a0, a1, a2, a3}, b0, b1);
+      c[0] = d_[0];
+      c[1] = d_[1];
+      c[2] = d_[2];
+      c[3] = d_[3];
+    }
+    #else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    #endif
 }
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): TMA/mbarrier pipeline disabled on MACA; block barrier.
+    __syncthreads();
+    #else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
+    #endif
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): TMA/mbarrier pipeline disabled on MACA; block barrier.
+    __syncthreads();
+    #else
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
+    #endif
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): TMA/mbarrier pipeline disabled on MACA; block barrier.
+    __syncthreads();
+    #else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
+    #endif
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): TMA/mbarrier pipeline disabled on MACA; block barrier.
+    __syncthreads();
+    #else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
+    #endif
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int row, unsigned long long* bar) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): TMA/mbarrier pipeline disabled on MACA; block barrier.
+    __syncthreads();
+    #else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
+    #endif
 }
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store.
+    basalt_cp16(dst, src);
+    #else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(su(dst)), "l"(src) : "memory");
+    #endif
 }
 // the barrier's arrival once every cp.async this thread issued has landed
 __device__ __forceinline__ void cp_async_arrive(unsigned long long* b) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): TMA/mbarrier pipeline disabled on MACA; block barrier.
+    __syncthreads();
+    #else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
+    #endif
 }
 // the consumer warps alone (the producer warp has its own loop): named barrier 1
 template <class C> __device__ __forceinline__ void consumers_sync() {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): named barrier -> block barrier.
+    __syncthreads();
+    #else
     asm volatile("bar.sync 1, %0;" ::"n"(C::NT - 32) : "memory");
+    #endif
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
@@ -212,7 +269,12 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             mb_init(empty + s, C::WT * C::WR);
         }
         mb_init(landed, C::NT - 32);   // every consumer thread's copies
+        #ifdef USE_MACA
+        // TODO(MACA-ACCURACY): TMA/mbarrier pipeline disabled on MACA; block barrier.
+        __syncthreads();
+        #else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        #endif
     }
     __syncthreads();
     if (threadIdx.x < 32) {
@@ -289,7 +351,12 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                                bf[slot][mr][1]);
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
+            #ifdef USE_MACA
+            // TODO(MACA-ACCURACY): TMA/mbarrier pipeline disabled on MACA; block barrier.
+            __syncthreads();
+            #else
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            #endif
             // release once every lane of the warp has finished its shared reads
             __syncwarp();
             if (lane == 0) mb_arrive(empty + st);
@@ -343,7 +410,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                             const bool odd = (q & 1) != 0;
                             const float2 v0 = v[j], v1 = v[j + 1], send = odd ? v0 : v1;
                             const float2 got =
-                                make_float2(__shfl_xor_sync(0xffffffffu, send.x, 1), __shfl_xor_sync(0xffffffffu, send.y, 1));
+                                make_float2(basalt_shfl_xor(send.x, 1, 32), basalt_shfl_xor(send.y, 1, 32));
                             const float4 o = odd ? make_float4(got.x, got.y, v1.x, v1.y) : make_float4(v0.x, v0.y, got.x, got.y);
                             const int r = rw + (j + odd) * 8 + 4 * (q >> 1);
                             if (tk >= p.ntok || r >= sg.rows) continue;
@@ -431,16 +498,16 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
         for (int t = 0; t < T; ++t)
             if (t < p.ntok) {
                 const int4 av = __ldg(reinterpret_cast<const int4*>(a + (int64_t) t * K + off));
-                sum[t] = __dp4a(wv.x, av.x, sum[t]);
-                sum[t] = __dp4a(wv.y, av.y, sum[t]);
-                sum[t] = __dp4a(wv.z, av.z, sum[t]);
-                sum[t] = __dp4a(wv.w, av.w, sum[t]);
+                sum[t] = DP4A(wv.x, av.x, sum[t]);
+                sum[t] = DP4A(wv.y, av.y, sum[t]);
+                sum[t] = DP4A(wv.z, av.z, sum[t]);
+                sum[t] = DP4A(wv.w, av.w, sum[t]);
             }
     }
 #pragma unroll
     for (int t = 0; t < T; ++t)
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], o);
+        for (int o = 16; o > 0; o >>= 1) sum[t] += basalt_shfl_xor(sum[t], o, 32);
     if (lane < T && lane < p.ntok) {
         int s = sum[0];
 #pragma unroll
@@ -499,11 +566,16 @@ EncodeFn encode_fn() {
     static const EncodeFn f = [] {
         void* fp = nullptr;
         cudaDriverEntryPointQueryResult q{};
+        #ifdef USE_MACA
+        // TODO(MACA-ACCURACY): driver entry-point query unavailable on MACA.
+        return (EncodeFn) nullptr;
+#else
         if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
             q != cudaDriverEntryPointSuccess) {
             cudaGetLastError();
             return (EncodeFn) nullptr;
         }
+#endif
         return reinterpret_cast<EncodeFn>(fp);
     }();
     return f;

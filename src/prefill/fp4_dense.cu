@@ -1,3 +1,28 @@
+// src/prefill/fp4_dense.cu - MACA port: host entry points stubbed (NVFP4 not enabled in MVP).
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): Blackwell NVFP4 TMA/block-scaled MMA unavailable on MACA.  Stubs implement
+// basalt::prefill::fp4_dense's declared API with no computation; replace in Phase 4.
+#include "basalt/prefill/fp4_dense.hpp"
+namespace basalt::prefill::fp4_dense {
+size_t act_bytes(int64_t rows, int64_t cols) {     return 0; }
+
+void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream) {     (void) x;     (void) rows;     (void) cols;     (void) ld;     (void) act;     (void) gs;     (void) stream; }
+
+void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream) {     (void) x;     (void) rowmax;     (void) rows;     (void) cols;     (void) ld;     (void) act;     (void) gs;     (void) stream; }
+
+void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, int64_t cols, void* act, float* gs, float* xn, void* stream) {     (void) x;     (void) w;     (void) eps;     (void) rows;     (void) cols;     (void) act;     (void) gs;     (void) xn;     (void) stream; }
+
+void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, bool add, void* stream) {     (void) w;     (void) w_scale;     (void) rows;     (void) K;     (void) act;     (void) gs;     (void) tokens;     (void) dst;     (void) ld;     (void) add;     (void) stream; }
+
+void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {     (void) w;     (void) w_scale;     (void) rows;     (void) K;     (void) act;     (void) gs;     (void) tokens;     (void) dst;     (void) ld;     (void) stream; }
+
+void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {     (void) w;     (void) w_scale;     (void) rows;     (void) K;     (void) act;     (void) gs;     (void) tokens;     (void) dst;     (void) ld;     (void) stream; }
+
+void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream, float* amax) {     (void) w_gate;     (void) w_up;     (void) s_gate;     (void) s_up;     (void) rows;     (void) K;     (void) act;     (void) gs;     (void) tokens;     (void) dst;     (void) ld;     (void) stream;     (void) amax; }
+
+
+}  // namespace basalt::prefill::fp4_dense
+#else  // !USE_MACA
 // src/prefill/fp4_dense.cu - see include/basalt/prefill/fp4_dense.hpp.
 // The tile structure follows Infernix's nvfp4_a4_tma_kernel (src/ops/linear/nvfp4/nvfp4_a4_tma.cuh, nvfp4_schedule.cuh,
 // src/ops/common/mbarrier.cuh, mma.cuh): TMA loads into a mbarrier full/empty pipeline, a producer warpgroup beside
@@ -787,3 +812,5 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
 }
 
 }  // namespace basalt::prefill::fp4_dense
+
+#endif  // USE_MACA

@@ -1,3 +1,47 @@
+// src/prefill/moe_fp4.cu - MACA port: host entry points stubbed (NVFP4 not enabled in MVP).
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): Blackwell NVFP4 block-scaled MMA/TMA is unavailable on MACA.  These
+// compile-through stubs implement basalt::prefill::fp4's declared API with no computation.
+// Phase 4 will replace them with MATLASS FP4 kernels or disable the NVFP4 model path.
+#include "basalt/prefill/moe_fp4.hpp"
+namespace basalt::prefill::fp4 {
+size_t a4_bytes(int64_t rows, int64_t cols, int experts) {     return 0; }
+
+size_t scale_count(int64_t rows, int experts) {     return 0; }
+
+void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {     (void) bounds;     (void) n;     (void) tile_off;     (void) stream; }
+
+void rebase(const int32_t* bounds, int n, int32_t* out, void* stream) {     (void) bounds;     (void) n;     (void) out;     (void) stream; }
+
+void quantize(const float* x, const int32_t* ids, const int32_t* bounds, const int32_t* tile_off, int n, void* a4, float* gs, int64_t cols, int64_t ld, int64_t rows, void* stream, bool two) {     (void) x;     (void) ids;     (void) bounds;     (void) tile_off;     (void) n;     (void) a4;     (void) gs;     (void) cols;     (void) ld;     (void) rows;     (void) stream;     (void) two; }
+
+void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_off, int n, void* a4, float* gs, int64_t cols, int64_t ld, int64_t rows, void* stream) {     (void) x;     (void) bounds;     (void) tile_off;     (void) n;     (void) a4;     (void) gs;     (void) cols;     (void) ld;     (void) rows;     (void) stream; }
+
+void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate) {     (void) bounds;     (void) n;     (void) tile_off;     (void) blk_off;     (void) stream;     (void) blk_gate; }
+
+size_t token_bytes(int64_t tokens, int64_t cols) {     return 0; }
+
+void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream, bool two) {     (void) x;     (void) tokens;     (void) cols;     (void) ld;     (void) a4;     (void) gs;     (void) stream;     (void) two; }
+
+void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {     (void) x;     (void) tokens;     (void) cols;     (void) ld;     (void) a4;     (void) gs;     (void) stream; }
+
+void run(const Product& p, void* stream) {     (void) p;     (void) stream; }
+
+void gather_tails(const Product& p, size_t tail_off, float* dst, void* stream) {     (void) p;     (void) tail_off;     (void) dst;     (void) stream; }
+
+void run_experts(const Group& g, int i0, int n, void* stream) {     (void) g;     (void) i0;     (void) n;     (void) stream; }
+
+int run_length(const Group& g, int i0, int64_t row_cap) {     return 0; }
+
+int run_group(const Group& g, int64_t row_cap, void* stream) {     return 0; }
+
+void run_batch(const Batch& b, void* stream) {     (void) b;     (void) stream; }
+
+void warm() { }
+
+
+}  // namespace basalt::prefill::fp4
+#else  // !USE_MACA
 // src/prefill/moe_fp4.cu - see include/basalt/prefill/moe_fp4.hpp.
 // The block-scaled MMA wrapper and the tile structure (64-token tiles x 128 weight rows, eight warps, activation
 // fragments through ldmatrix, scale registers per 64-wide K step) follow Infernix's grouped NVFP4 GEMM
@@ -1811,3 +1855,5 @@ void warm() {
     (void) cudaGetLastError();
 }
 }  // namespace basalt::prefill::fp4
+
+#endif  // USE_MACA

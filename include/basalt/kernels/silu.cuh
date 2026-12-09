@@ -21,11 +21,21 @@ __device__ __forceinline__ float silu_quotient(float g) {
     const bool low = t < -126.0f;
     t = low ? __fmul_rn(t, 0.5f) : t;
     float e;
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): ex2.approx -> exp2f.
+    e = exp2f(t);
+    #else
     asm("ex2.approx.f32 %0, %1;" : "=f"(e) : "f"(t));
+    #endif
     e = low ? __fmul_rn(e, e) : e;
     const float d = __fadd_rn(e, 1.0f);
     float y;
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): rcp.approx -> 1.0f/x.
+    y = 1.0f / d;
+    #else
     asm("rcp.approx.f32 %0, %1;" : "=f"(y) : "f"(d));
+    #endif
     y = __fmaf_rn(y, __fmaf_rn(-d, y, 1.0f), y);
     const float q0 = __fmaf_rn(g, y, 0.0f);
     float q = __fmaf_rn(y, __fmaf_rn(-d, q0, g), q0);

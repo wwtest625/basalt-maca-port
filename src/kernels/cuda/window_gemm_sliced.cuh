@@ -16,6 +16,8 @@
 // weights, the slices reduced in the block.
 #pragma once
 
+#include "basalt/maca/maca_compat.cuh"
+
 #include "window_gemm.cuh"
 
 namespace basalt::kernels::wgemm::detail {
@@ -37,7 +39,12 @@ struct SlicedCfg {
 
 template <int N> __device__ __forceinline__ void cp_async_ca(void* smem, const void* gmem) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store.
+    basalt_cp16(smem, gmem);
+    #else
     asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
+    #endif
 }
 
 // One block's 16 rows: tile `tile` of the call's tiles.

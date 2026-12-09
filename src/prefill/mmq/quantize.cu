@@ -1,3 +1,4 @@
+#include "basalt/maca/maca_compat.cuh"
 // SPDX-License-Identifier: MIT
 // Quantizes float activation rows to the block_q8_1_mmq layout, gathering rows through an index map.
 // llama.cpp commit 3cf03257f219afbe7334045ff7c6a06ac68c627d (https://github.com/ggml-org/llama.cpp),
@@ -54,7 +55,7 @@ static __global__ void quantize_mmq_q8_1(
     // Exchange max. abs. value between vals_per_scale/4 threads.
 #pragma unroll
     for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        amax = fmaxf(amax, basalt_shfl_xor(amax, offset, WARP_SIZE));
     }
 
     float d = 0.0f;
@@ -80,7 +81,7 @@ static __global__ void quantize_mmq_q8_1(
         int isum = (int) q.x + (int) q.y + (int) q.z + (int) q.w;
 #pragma unroll
         for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-            isum += __shfl_xor_sync(0xFFFFFFFF, isum, offset, WARP_SIZE);
+            isum += basalt_shfl_xor(isum, offset, WARP_SIZE);
         }
         sum = d * (float) isum;
     }
@@ -195,7 +196,7 @@ static __global__ void swiglu_clamped_quantize_mmq_q8_1(
 
 #pragma unroll
     for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        amax = fmaxf(amax, basalt_shfl_xor(amax, offset, WARP_SIZE));
     }
 
     float d = 0.0f;
@@ -220,7 +221,7 @@ static __global__ void swiglu_clamped_quantize_mmq_q8_1(
         int isum = (int) q.x + (int) q.y + (int) q.z + (int) q.w;
 #pragma unroll
         for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
-            isum += __shfl_xor_sync(0xFFFFFFFF, isum, offset, WARP_SIZE);
+            isum += basalt_shfl_xor(isum, offset, WARP_SIZE);
         }
         sum = d * (float) isum;
     }

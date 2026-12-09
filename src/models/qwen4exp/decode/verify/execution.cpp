@@ -170,7 +170,19 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
-    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+#ifdef USE_MACA
+    cudaError_t le = cudaSuccess;
+    if (!maca_graph_enabled()) {
+        std::string rerr;
+        const bool ok = record_window(T, cs_, rerr);
+        if (!ok) {
+            if (tail) { release_gpu_waits(5000); (void) peer_released(); }
+            err = rerr.empty() ? "verify: eager window failed" : rerr;
+            return false;
+        }
+    } else
+#endif
+    le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);

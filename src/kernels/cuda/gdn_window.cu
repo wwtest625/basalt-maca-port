@@ -342,8 +342,8 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         yk[t] = is_tree ? conv_silu_tree<MAXT>(hk, wk, xk, t, a.tree_parent) : conv_silu<MAXT>(hk, wk, xk, t);
         float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
         for (int o = 16; o > 0; o >>= 1) {
-            sq += __shfl_xor_sync(0xffffffffu, sq, o);
-            sk += __shfl_xor_sync(0xffffffffu, sk, o);
+            sq += basalt_shfl_xor(sq, o, 32);
+            sk += basalt_shfl_xor(sk, o, 32);
         }
         if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
         if (rg == 1) {
@@ -384,7 +384,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 #pragma unroll
             for (int k = 0; k < 4; ++k) acc = fmaf(x[lane + 32 * k], y[lane + 32 * k], acc);
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            for (int o = 16; o > 0; o >>= 1) acc += basalt_shfl_xor(acc, o, 32);
             return acc;
         };
         for (int t = 0; t < T; ++t) {
@@ -501,7 +501,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 #pragma unroll
             for (int t0 = 0; t0 < MAXT; t0 += 8) {   // eight tokens a pass: lane 4 i + r sends token t0 + i to rank r
                 const int t = t0 + lane / 4, r = lane % 4;
-                const float v = __shfl_sync(0xffffffffu, wsum_t, t & 31);
+                const float v = basalt_shfl(wsum_t, t & 31, 32);
                 if (t < T) *cluster->map_shared_rank(&sm.wsum[t][rank], r) = v;
             }
         }
@@ -669,8 +669,8 @@ __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const 
             yk[t] = conv(hk, wk, &sm.x[1][0][tid], t);
             float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
             for (int o = 16; o > 0; o >>= 1) {
-                sq += __shfl_xor_sync(0xffffffffu, sq, o);
-                sk += __shfl_xor_sync(0xffffffffu, sk, o);
+                sq += basalt_shfl_xor(sq, o, 32);
+                sk += basalt_shfl_xor(sk, o, 32);
             }
             if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
         }
@@ -754,7 +754,7 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
 #pragma unroll
             for (int k = 0; k < 4; ++k) acc = fmaf(x[lane + 32 * k], y[lane + 32 * k], acc);
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            for (int o = 16; o > 0; o >>= 1) acc += basalt_shfl_xor(acc, o, 32);
             return acc;
         };
         for (int t = 0; t < T; ++t) {

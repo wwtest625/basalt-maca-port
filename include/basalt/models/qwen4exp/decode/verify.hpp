@@ -664,6 +664,10 @@ private:
     bool staged_ = false;
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
+#ifdef USE_MACA
+    bool record_commit_eager(cudaStream_t cm, std::string& err);  // solo commit kernels on cm
+    bool record_commit_batch_eager(int R, cudaStream_t cs, std::string& err);  // batch commit kernels on cs
+#endif
     double prof_graph0_ = 0;                        // the graph's start to layer 0's first stamp (ns, summed)
     static constexpr int kProfPer = 33;              // stamps per layer (32 left the hc-read second
                                       // half's up-stamp at slot 32 = the next layer's slot 0: D8)

@@ -16,6 +16,9 @@ namespace basalt::core {
 using namespace verify_detail;
 
 bool Verifier::capture_batch(int R, std::string& err) {
+#ifdef USE_MACA
+    if (!maca_graph_enabled()) { batch_rec_ = false; pdl_rec_ = false; pdl_off_ = true; return true; }
+#endif
     const uint64_t key = bkey(R);
     cudaGraphExec_t& ex = exec_bm_[key];
     if (ex != nullptr) return true;
@@ -80,6 +83,10 @@ bool Verifier::instantiate_batch(cudaGraphExec_t& ex, cudaGraph_t graph, std::st
 }
 
 bool Verifier::capture_commit_batch(int R, std::string& err) {
+#ifdef USE_MACA
+    // Eager mode: the batch commit kernels are emitted at the batch commit launch point.
+    if (!maca_graph_enabled()) return true;
+#endif
     cudaGraphExec_t& cex = commit_bm_[R];
     if (cex != nullptr) return true;
     using namespace basalt::kernels;
@@ -150,6 +157,62 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
     if (err.find("out of memory") != std::string::npos && evict_batch_graph(R)) { (void) cudaGetLastError(); cex = nullptr; return capture_commit_batch(R, err); }
     return false;
 }
+
+#ifdef USE_MACA
+// Eager counterpart of capture_commit_batch(): emit the same batch commit kernels on cs with no graph.
+bool Verifier::record_commit_batch_eager(int R, cudaStream_t cs, std::string& err) {
+    using namespace basalt::kernels;
+    const ModelGeometry& g = *g_;
+    const QsaShapes s = shapes_of(g);
+    const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
+    const int64_t CB = 2 + MT;
+    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const int64_t HS = (int64_t) NG_HIST * ple_hc_dim();
+    bool ok = true;
+    try {
+        copy_i32_from_mapped(commitb_, m_commitb_, (int64_t) slots_.size() * CB, cs);
+        copy_i32_from_mapped((int32_t*) segb_, (const int32_t*) m_segb_, (int64_t) R * kSegRowWords, cs);
+        copy_i32_from_mapped((int32_t*) segf_, (const int32_t*) m_segf_, (int64_t) std::min<int64_t>(R, segf_cap_) * kSegRowWords, cs);
+        copy_i32_from_mapped((int32_t*) d_qrows_, (const int32_t*) m_qseg_, (int64_t) (kQsaSegMaxRows + kVerifyMaxT) * kQsaSegWords, cs);
+        int64_t qsa_index = 0, gdn_index = 0;
+        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        {
+            GdnCommitSeg ga;
+            ga.rows = segf_; ga.state_off = (size_t) gdn_index * gdn_floats; ga.state_stride = gdn_floats;
+            ga.h = h_L_ + (size_t) gdn_index * MT * C; ga.qkv = qkv_L_ + (size_t) gdn_index * MT * C;
+            ga.gate = gate_L_ + (size_t) gdn_index * MT * HV; ga.beta = beta_L_ + (size_t) gdn_index * MT * HV;
+            ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
+            ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_rows = (int) std::min<int64_t>(R, segf_cap_);
+            ga.single_in_place = batch_gdn_in_place(g.n_embd) ? 1 : 0;
+            for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
+            gdn_commit_layers_seg(ga, cs, kCommitBlocks);
+        }
+        {
+            QsaSegCommit qc;
+            qc.segs = d_qsegs_; qc.pos = commitb_ + 2; qc.pos_stride = (int) CB; qc.epsilon = EPS; qc.n_seg = R;
+            qc.rope_pos = pos_ + MT * g.n_head; qc.rope_stride = (int) g.n_head_kv;
+            for (int64_t l = lb_; l < le_ && ok; ++l) {
+                if (!is_qsa_layer(g, l)) continue;
+                const LayerView v(*wt_, l);
+                const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
+                if (!wikn || qc.n_layers >= kQsaCommitMaxLayers) { ok = false; break; }
+                QsaSegCommitLayer& q = qc.layer[qc.n_layers++];
+                q.slots = d_qslots_[(size_t) qsa_index];
+                q.raw = idx_raw_L_ + (size_t) (qsa_index * MT) * ID;
+                q.gamma = (const float*) wikn->data;
+                ++qsa_index;
+            }
+            if (ok) native_qsa_indexer_commit_seg(qc, s, rope_scaling(), cs);
+        }
+        if (ok && ss_->ple.ready() && ple_stage()) ple_hist_scatter(d_ple_slots_, hist_snap_, segb_, HS, R, cs);
+    } catch (const std::exception& e) {
+        err = std::string("verify batch commit: ") + e.what();
+        ok = false;
+    }
+    return ok;
+}
+#endif
 
 bool Verifier::evict_batch_graph(int keep) {
     int victim = -1;

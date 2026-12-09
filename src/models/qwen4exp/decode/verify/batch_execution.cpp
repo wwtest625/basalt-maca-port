@@ -151,7 +151,21 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
-    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
+#ifdef USE_MACA
+    cudaError_t le = cudaSuccess;
+    if (!maca_graph_enabled()) {
+        std::string rerr;
+        batch_rec_ = true;
+        const bool ok = record_window(R, cs_, rerr);
+        batch_rec_ = false;
+        if (!ok) {
+            if (dm) { release_gpu_waits(5000); (void) peer_released(); }
+            err = rerr.empty() ? "verify: eager batch window failed" : rerr;
+            return false;
+        }
+    } else
+#endif
+    le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
@@ -275,7 +289,13 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     order_after_commit();
-    const cudaError_t le = cudaGraphLaunch(commit_bm_[last_t_], cs_);
+#ifdef USE_MACA
+    cudaError_t le = cudaSuccess;
+    if (!maca_graph_enabled()) {
+        if (!record_commit_batch_eager(last_t_, cs_, err)) return false;
+    } else
+#endif
+    le = cudaGraphLaunch(commit_bm_[last_t_], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
     // (the PLE history the commit leaves is known from the tokens: it advances now, the graph runs beside the caller)
     if (ple_stage())

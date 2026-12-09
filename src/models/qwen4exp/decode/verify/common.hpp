@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -13,6 +14,16 @@ namespace basalt::core::verify_detail {
 constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+#ifdef USE_MACA
+// A pure-CPU cu-bridge cannot capture/launch an mcGraph by default; when BASALT_MACA_GRAPH is
+// unset, verify emits its kernels inline on the stream (eager), using the same record_* bodies the
+// graphs would capture.  Setting the variable keeps the full capture + launch path for testing.
+inline bool maca_graph_enabled() {
+    const char* v = std::getenv("BASALT_MACA_GRAPH");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+#endif
 
 struct Bump {
     uint8_t* base = nullptr;

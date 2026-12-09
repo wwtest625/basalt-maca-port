@@ -116,6 +116,10 @@ void Verifier::order_after_commit(bool solo) {
 // The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
 // blocks that claim them one at a time (the next window's finisher claims what is left).
 bool Verifier::capture_commit(std::string& err) {
+#ifdef USE_MACA
+    // Eager mode: the commit kernels are emitted by record_commit_eager() at the commit launch point.
+    if (!maca_graph_enabled()) return true;
+#endif
     cudaGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0];
     bool& stale_c = stale_commit_[lazy_on() ? 1 : 0];
     if (exec_c != nullptr && !stale_c) return true;
@@ -180,6 +184,56 @@ bool Verifier::capture_commit(std::string& err) {
     cudaGraphDestroy(graph);
     return true;
 }
+
+#ifdef USE_MACA
+// Eager counterpart of capture_commit(): emit exactly the same commit kernels on cm_ without a graph.
+// The body below is transcribed from capture_commit's captured section; the CUDA graph path is untouched.
+bool Verifier::record_commit_eager(cudaStream_t cm, std::string& err) {
+    using namespace basalt::kernels;
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const QsaShapes s = shapes_of(g);
+    const int64_t ID = g.idx_key_dim, MT = max_t_;
+    const int64_t TS = (s.idx_block - 1) * ID;
+    const int64_t HS = (int64_t) NG_HIST * ple_hc_dim();
+    bool ok = true;
+    try {
+        if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 3), cm);
+        const int64_t nG = g.n_gdn_layers();
+        copy_i32_from_mapped(commit_, m_commit_, 2 + MT + nG, cm);
+        gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT + nG, m_pend_, cm);
+        int64_t qsa_index = 0;
+        for (int64_t l = 0; l < lb_; ++l) qsa_index += is_qsa_layer(g, l) ? 1 : 0;
+        {
+            const GdnCommitLayers ga = commit_gdn_args();
+            QsaCommitLayers qa;
+            qa.pos = commit_ + 2; qa.epsilon = EPS; qa.n_tok = (int) MT;
+            qa.rope_pos = pos_ + MT * g.n_head; qa.rope_stride = (int) g.n_head_kv;
+            for (int64_t l = lb_; l < le_ && ok; ++l) {
+                if (!is_qsa_layer(g, l)) continue;
+                const LayerView v(*wt_, l);
+                const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
+                if (!wikn || qa.n_layers >= kQsaCommitMaxLayers) { ok = false; break; }
+                const QsaState& st = ss.qsa_states[qsa_index + qa.n_layers];
+                QsaCommitLayer& q = qa.layer[qa.n_layers++];
+                q.raw = idx_raw_L_ + (size_t) ((qsa_index + qa.n_layers - 1) * MT) * ID;
+                q.tail_snap = tail_snap_ + (size_t) ((qsa_index + qa.n_layers - 1) * TS);
+                q.gamma = (const float*) wikn->data;
+                q.tail = st.idx_tail; q.dead = st.idx_dead; q.pooled = st.idx_pooled; q.block_pos = st.idx_block_pos;
+                q.max_cells = (int) st.max_cells; q.pooled_stride = (int) st.idx_pooled_stride;
+            }
+            if (ok) native_qsa_indexer_commit_layers(qa, s, rope_scaling(), cm);
+            if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm);
+            if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm, kCommitBlocks);
+        }
+        if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 4), cm);
+    } catch (const std::exception& e) {
+        err = std::string("verify commit: ") + e.what();
+        ok = false;
+    }
+    return ok;
+}
+#endif
 
 void Verifier::set_commit_async(bool on) { g_commit_async = on; }
 
@@ -273,7 +327,13 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         if (!go_recorded) cudaEventRecord(ev_commit_go_, cs_);
         cudaStreamWaitEvent(cm_, ev_commit_go_, 0);
         decode_events().record(DecodeEvents::kCommitPre, cm_);
-        const cudaError_t le = cudaGraphLaunch(commit_exec_[lazy_on() ? 1 : 0], cm_);
+#ifdef USE_MACA
+        cudaError_t le = cudaSuccess;
+        if (!maca_graph_enabled()) {
+            if (!record_commit_eager(cm_, err)) return false;
+        } else
+#endif
+        le = cudaGraphLaunch(commit_exec_[lazy_on() ? 1 : 0], cm_);
         decode_events().record(DecodeEvents::kCommitPost, cm_);
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
         if (gs_split_ && gs_live_) {   // the peer's heads, on its stream behind its window

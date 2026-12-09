@@ -2923,12 +2923,12 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
                 const Q81Block* xb = x + (size_t) c * nb + kb;
                 const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
                 int v = DP4A(int(wq[i].x), u[0], DP4A(int(wq[i].y), u[1], DP4A(int(wq[i].z), u[2], DP4A(int(wq[i].w), u[3], 0))));
-                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                v += basalt_shfl_xor(v, 1, 32);
                 const float dx = __low2float(xb->ds);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const int vj = __shfl_sync(0xffffffffu, v, src + 8 * j);
-                    const float dj = __shfl_sync(0xffffffffu, dx, src + 8 * j);
+                    const int vj = basalt_shfl(v, src + 8 * j, 32);
+                    const float dj = basalt_shfl(dx, src + 8 * j, 32);
                     acc[c] = fmaf(dj, float(vj), acc[c]);
                 }
             }
@@ -2937,8 +2937,8 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     const float sc = valid ? __ldg(m.s[k] + row) : 0.0f;
 #pragma unroll
     for (int c = 0; c < NC; ++c) {   // lane i holds chain i: (c0 + c1) + (c2 + c3)
-        const float s01 = __fadd_rn(acc[c], __shfl_down_sync(0xffffffffu, acc[c], 1));
-        const float s23 = __shfl_down_sync(0xffffffffu, s01, 2);
+        const float s01 = __fadd_rn(acc[c], basalt_shfl_down(acc[c], 1, 32));
+        const float s23 = basalt_shfl_down(s01, 2, 32);
         if (valid && lane == 0) m.y[k][(size_t) c * n_out + row] = __fmul_rn(__fadd_rn(s01, s23), sc);
     }
 }

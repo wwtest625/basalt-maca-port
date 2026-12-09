@@ -199,7 +199,7 @@ __global__ void route_plan_few(const float* __restrict__ logits, int32_t* __rest
     const unsigned firsts = basalt_ballot32(is_first);
     int ent = 0;   // the entries of the experts whose first entry comes earlier
     for (int i = 0; i < 32; ++i) {
-        const int fi = __shfl_sync(0xffffffffu, first, i);
+        const int fi = basalt_shfl(first, i, 32);
         ent += i < n && fi < first ? 1 : 0;
     }
     const long long capx = p.capx;

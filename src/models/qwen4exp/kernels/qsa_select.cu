@@ -497,8 +497,8 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int64_t width
     const unsigned hit = basalt_ballot32(d >= 0);
     if (hit) {
         const int src = 31 - __clz(hit);      // the highest lane with a hit holds the largest digit
-        d = __shfl_sync(0xffffffffu, d, src);
-        ca = __shfl_sync(0xffffffffu, ca, src);
+        d = basalt_shfl(d, src, 32);
+        ca = basalt_shfl(ca, src, 32);
     } else {
         d = 0;
         ca = above + sfx - h[0];                  // read on lane 0: every bin over 0
@@ -696,8 +696,8 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         }
         int32_t* dst = out + run_sel + ps - my_sel;
         for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
-        run_eq += __shfl_sync(0xffffffffu, pe, 31);
-        run_sel += __shfl_sync(0xffffffffu, ps, 31);
+        run_eq += basalt_shfl(pe, 31, 32);
+        run_sel += basalt_shfl(ps, 31, 32);
     }
 }
 
@@ -787,8 +787,8 @@ __device__ __forceinline__ float heads_score(float a0, float a1, float a2, float
     f += basalt_shfl_xor(f, 2, 32);
     f += basalt_shfl_xor(f, 1, 32);
     const float r = f > 0.0f ? f : 0.0f;
-    const float g1 = __shfl_sync(0xffffffffu, r, 8), g2 = __shfl_sync(0xffffffffu, r, 16),
-                g3 = __shfl_sync(0xffffffffu, r, 24);
+    const float g1 = basalt_shfl(r, 8, 32), g2 = basalt_shfl(r, 16, 32),
+                g3 = basalt_shfl(r, 24, 32);
     return ((r + g1) + g2) + g3;
 }
 
@@ -1088,7 +1088,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
             // no hit cannot happen (the cells total n_kv > width); the reference would then take digit 0
             const int who = hit ? __ffs(hit) - 1 : CL_N - 1;
             const int owner = CL_N - 1 - who;
-            const int excl_s = __shfl_sync(0xffffffffu, excl, who);
+            const int excl_s = basalt_shfl(excl, who, 32);
             if ((int) rank == owner) {
                 // within the slice: bin j of the slice, from the top
                 const int needc = need - excl_s;
@@ -1102,7 +1102,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                 const unsigned h2 = basalt_ballot32(ex < needc && x >= needc);
                 const int w2 = h2 ? __ffs(h2) - 1 : 0;
                 const int dig = 32 * owner + w2;
-                const int add = excl_s + __shfl_sync(0xffffffffu, ex, w2);
+                const int add = excl_s + basalt_shfl(ex, w2, 32);
                 if (lane < CL_N)
                     st_async2(cl_map32(smem_u32(&sdig[pass][0]), (unsigned) lane),
                               (unsigned long long) (uint32_t) dig | ((unsigned long long) (uint32_t) add << 32),
@@ -1622,8 +1622,8 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
             }
             const unsigned m = basalt_ballot32(best >= 0);
             const int top = m ? 31 - __clz((int) m) : 0;
-            const int dsel = __shfl_sync(0xffffffffu, best, top), csel = __shfl_sync(0xffffffffu, best_cum, top);
-            const int all = __shfl_sync(0xffffffffu, suf, 0), h0 = __shfl_sync(0xffffffffu, v[0], 0);
+            const int dsel = basalt_shfl(best, top, 32), csel = basalt_shfl(best_cum, top, 32);
+            const int all = basalt_shfl(suf, 0, 32), h0 = basalt_shfl(v[0], 0, 32);
             if (lane == 0) {
                 s_misc[0] = m ? dsel : 0;
                 s_misc[1] = m ? csel : above + all - h0;   // digit 0: every cell of digits 1..255 is above it

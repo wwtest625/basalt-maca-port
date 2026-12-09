@@ -1690,7 +1690,7 @@ __global__ void tree_verify_sample_kernel(const float* __restrict__ logits, int 
         const float* row = logits + (size_t) cur * (size_t) n_vocab;
         float mx = -INFINITY;
         for (int i = tid; i < n_vocab; i += 256) mx = fmaxf(mx, row[i]);
-        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, basalt_shfl_xor(mx, o, 32));
         if (lane == 0) s_red[warp] = mx;
         __syncthreads();
         if (tid == 0) {

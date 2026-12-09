@@ -44,6 +44,10 @@ void Verifier::pick_ple_dev() {
 
 bool Verifier::capture(int T, std::string& err) {
     pick_ple_dev();
+#ifdef USE_MACA
+    // Eager mode: the window is emitted directly on cs_ at the launch point; no graph to capture.
+    if (!maca_graph_enabled()) { pdl_rec_ = false; pdl_off_ = true; return true; }
+#endif
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
     bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];
     if (exec_t != nullptr && !stale_t) return true;

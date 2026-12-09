@@ -16,6 +16,9 @@
 
 #include "basalt/log.hpp"
 
+#include <cublas_v2.h>
+#include <mutex>
+
 namespace basalt::prefill::q8 {
 namespace {
 
@@ -625,8 +628,6 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
 // Real mcBLAS Q8_0 product.  Q8 uses one int8 scale per 32-value block, so the exact contract is a
 // per-block INT8 GEMM (int32 accumulate) followed by an FP32 epilogue that applies
 // a_scale[kb][t] * w_scale[kb][r] in K order.  No scalar MMA / ldmatrix / TMA fallback is used.
-#include <cublas_v2.h>
-#include <mutex>
 namespace {
 constexpr int kQ8MaxDev = 16;
 std::mutex g_q8_mu[kQ8MaxDev];
@@ -647,14 +648,14 @@ cublasHandle_t q8_maca_handle(int dev, cudaStream_t st) {
     return g_q8_h[dev];
 }
 
-// sums[kb * rows * wcols + t * wcols + r] -> dst[t * ld + r], scaled per (kb, t, r).
+// sums[kb * tokens * wrows + t * wrows + r] -> dst[t * ld + r], scaled per (kb, t, r).
 __global__ void q8_maca_epilogue(const int* __restrict__ sums, const float* __restrict__ a_scale,
                                  const __half* __restrict__ w_scale, float* __restrict__ dst, int64_t ld,
-                                 int rows, int wcols, int nb, int as_ld, int ws_ld, int epi) {
+                                 int tokens, int wrows, int nb, int as_ld, int ws_ld, int epi) {
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t total = (int64_t) wcols * rows;
+    const int64_t total = (int64_t) wrows * tokens;
     if (idx >= total) return;
-    const int r = (int) (idx % (int64_t) wcols), t = (int) (idx / (int64_t) wcols);
+    const int r = (int) (idx % (int64_t) wrows), t = (int) (idx / (int64_t) wrows);
     float acc = epi == (int) Epilogue::Add ? dst[t * ld + r] : 0.0f;
     for (int kb = 0; kb < nb; ++kb) {
         const float da = __ldg(a_scale + (int64_t) kb * as_ld + t);
@@ -667,7 +668,8 @@ __global__ void q8_maca_epilogue(const int* __restrict__ sums, const float* __re
 
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
                     void* stream) {
-#ifdef USE_MACA
+    // USE_MACA is selected by the outer #ifdef above; the #else below keeps the original CUDA
+    // tensor-core implementation verbatim for NVIDIA builds.
     if (rows <= 0 || nseg < 1) return;
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
@@ -715,10 +717,11 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
             }
         }
         q8_maca_epilogue<<<(unsigned) ((total + 255) / 256), 256, 0, st>>>(
-            g_q8_sum[dev], a_scale, s.w_scales_t, s.dst, s.ld_dst, (int) s.rows, (int) rows, nb, as_ld, ws_ld,
-            (int) epi);
+            g_q8_sum[dev], a_scale, reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, (int) rows,
+            (int) s.rows, nb, as_ld, ws_ld, (int) epi);
     }
     return;
+}
 #else
     if (rows <= 0 || nseg < 1) return;
     if (nseg > MAX_SEG || w_cols % 64 != 0) {

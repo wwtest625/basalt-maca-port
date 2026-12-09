@@ -32,6 +32,9 @@
 
 #include "basalt/log.hpp"
 
+#include <cublas_v2.h>
+#include <mutex>
+
 namespace basalt::prefill::fp8 {
 namespace {
 
@@ -607,8 +610,6 @@ void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld)
 #ifdef USE_MACA
 // Real mcBLAS FP8 product: E4M3 codes are decoded to BF16, cublasGemmEx accumulates in FP32,
 // and an exact epilogue applies the FP32 row scale and the per-matrix FP32 weight scale.
-#include <cublas_v2.h>
-#include <mutex>
 namespace {
 constexpr int kFp8MaxDev = 16;
 std::mutex g_fp8_mu[kFp8MaxDev];
@@ -631,7 +632,8 @@ cublasHandle_t fp8_maca_handle(int dev, cudaStream_t st) {
     return g_fp8_h[dev];
 }
 
-void fp8_maca_buf(uint16_t*& p, size_t& have, size_t need) {
+template <typename T>
+void fp8_maca_buf(T*& p, size_t& have, size_t need) {
     if (p != nullptr && have >= need) return;
     if (p) cudaFree(p);
     if (cudaMalloc(reinterpret_cast<void**>(&p), need) != cudaSuccess) {
@@ -641,17 +643,16 @@ void fp8_maca_buf(uint16_t*& p, size_t& have, size_t need) {
     have = need;
 }
 
+// Exact E4M3FN -> BF16 conversion (the same formula verified over all 254 codes in Batch 1).
 __device__ __forceinline__ uint16_t e4m3_to_bf16(uint8_t c) {
-    const unsigned sign = c & 0x80u, e = (c >> 3) & 0x0fu, m = c & 7u;
-    unsigned b;
-    if (e == 0) {  // subnormal: m * 2^-9 -> bf16 exponent 118 (2^-9)
-        b = (sign << 8) | (118u << 7) | (m << 4);
-    } else if (e == 15 && m == 7) {
-        b = 0x7e00u;  // NaN -> canonical NaN; the encoder never produces it
-    } else {
-        b = (sign << 8) | (e + 112u) << 7 | (m << 4);  // E4M3 bias 7 -> BF16 bias 127
-    }
-    return (uint16_t) b;
+    const float sign = (c & 0x80u) ? -1.0f : 1.0f;
+    const int e = (c >> 3) & 0x0f;
+    const int m = c & 0x07;
+    float v;
+    if (e == 0) v = sign * (float) m * 0.001953125f;  // subnormals: m * 2^-9
+    else if (e == 15 && m == 7) return 0x7fc0u;      // NaN -> canonical quiet NaN
+    else v = sign * ldexpf(1.0f + (float) m * 0.125f, e - 7);
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v));
 }
 
 __global__ void fp8_decode_bf16(const uint8_t* __restrict__ codes, uint16_t* __restrict__ out, size_t n) {

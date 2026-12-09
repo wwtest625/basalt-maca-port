@@ -1836,6 +1836,10 @@ std::atomic<long> g_mmvq_mma_launches{0};
 // The current device's SM count if it runs native_iq4_xs_mma_kernel (int8 MMA, with
 // device code for it in this build), else 0; per device
 int mmvq_mma_sms() {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): Q8_0 / IQ4_XS MMA kernels use scalar pseudo-MMA on MACA; disable at source.
+    return 0;
+#else
     static std::atomic<int> known[64];   // 0 unknown, -1 no, else the SM count
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -1856,6 +1860,7 @@ int mmvq_mma_sms() {
         known[dev].store(v, std::memory_order_release);
     }
     return v > 0 ? v : 0;
+#endif
 }
 // 32 rows per block while that still gives every SM a block, else 16
 void launch_iq4_xs_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, int sms,
@@ -2809,19 +2814,19 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
             const Q81Block* xb = p.x + (size_t) c * nb + kbx;
             const int* u = reinterpret_cast<const int*>(xb->qs) + 2 * q;
             int v = DP4A(wq.x, u[0], DP4A(wq.y, u[1], 0));
-            v += __shfl_xor_sync(0xffffffffu, v, 2);
-            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            v += basalt_shfl_xor(v, 2, 32);
+            v += basalt_shfl_xor(v, 1, 32);
             const float sc = __fmul_rn(dw, __low2float(xb->ds));
-            const int v_hi = __shfl_down_sync(0xffffffffu, v, 16);
-            const float sc_hi = __shfl_down_sync(0xffffffffu, sc, 16);
+            const int v_hi = basalt_shfl_down(v, 16, 32);
+            const float sc_hi = basalt_shfl_down(sc, 16, 32);
             acc[c] = fmaf(sc_hi, float(v_hi), fmaf(sc, float(v), acc[c]));
         }
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {   // lanes 4 i hold chain i: (c0 + c1) + (c2 + c3)
-        const float a1 = __shfl_down_sync(0xffffffffu, acc[c], 4);
+        const float a1 = basalt_shfl_down(acc[c], 4, 32);
         const float s01 = __fadd_rn(acc[c], a1);   // at lane 0: c0 + c1, at lane 8: c2 + c3
-        const float s23 = __shfl_down_sync(0xffffffffu, s01, 8);
+        const float s23 = basalt_shfl_down(s01, 8, 32);
         if (valid && lane == 0)
             p.y[(size_t) c * p.n_out + row] =
                 w.row_scales != nullptr ? __fmul_rn(__fadd_rn(s01, s23), wrow) : qc_out(__fadd_rn(s01, s23), softcap);
@@ -2983,6 +2988,31 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
             if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
         }
     }
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): the wide/as path uses scalar pseudo-MMA (qc_mma).  Slice columns
+    // into groups of at most 3 and run the exact DP4A GEMV kernel for each slice (4 rows/block).
+    (void) shape;
+    const int rows = 4;
+    for (int c0 = 0; c0 < ncols; c0 += 3) {
+        const int cnt = std::min(3, ncols - c0);
+        SegArgs sa{};
+        int send = 0;
+        for (int i = 0; i < 3; ++i) {
+            const int k = i < n_seg ? i : n_seg - 1;
+            if (i < n_seg) send += (n_out[k] + rows - 1) / rows;
+            sa.end[i] = send;
+            sa.row0[i] = row0[k];
+            sa.n_out[i] = n_out[k];
+            sa.x[i] = x[k] + (size_t) c0 * (n_in / 32);
+            sa.y[i] = y[k] + (size_t) c0 * n_out[k];
+            if (((uintptr_t) sa.x[i] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
+        }
+        if (cnt == 1) launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap);
+        else if (cnt == 2) launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap);
+        else launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap);
+    }
+    return;
+#else
     const int rows = ncols <= 3 ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
     SegArgs a{};
     int end = 0;
@@ -3009,6 +3039,7 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
     else if (shape == 1) launch_q8p_chain_as<2, 4, 4, 2>(w, a, end, n_in, ncols, s, softcap);
     else if (shape == 2) launch_q8p_chain_as<2, 2, 4, 2>(w, a, end, n_in, ncols, s, softcap);
     else launch_q8p_chain_as<2, 4, 2, 1>(w, a, end, n_in, ncols, s, softcap);
+#endif
 }
 
 }  // namespace

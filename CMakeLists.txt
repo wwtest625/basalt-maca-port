@@ -1,8 +1,9 @@
 # basalt: a local inference engine for one NVIDIA GPU.
 cmake_minimum_required(VERSION 3.24)
+option(USE_MACA "Enable MetaX MACA backend (cu-bridge / mxcc)" OFF)
 # The compute capability defaults by target architecture (120 on x86-64, 121 on Arm64), which is known only after
 # project(): cmake/target_arch.cmake sets it there when the caller named none.
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+if(NOT USE_MACA AND NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(_basalt_cuda_arch_default ON)
 endif()
 # CUDA code links the static CUDA runtime by default, while CUDA::cudart links the shared one. MSVC rejects the symbols
@@ -68,18 +69,48 @@ endfunction()
 
 # the CUDA language gives the .cu compile rules but not the imported targets, so `CUDA::cudart` is brought in
 # explicitly for the host-side programs that call the runtime themselves
-find_package(CUDAToolkit REQUIRED)
-# Main kernels (NVFP4 tensor cores, TMA, Blackwell instructions) compile for sm_120 only.
-# When PEER_ADA is enabled, peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally compile
-# for sm_89 (Ada) so a non-Blackwell card can serve as the expert tier.
-# cmake/target_arch.cmake has checked CMAKE_CUDA_ARCHITECTURES: one capability, 12.0 or 12.1 (BASALT_CUDA_CC).
-if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
-  message(FATAL_ERROR "CUDA ${CMAKE_CUDA_COMPILER_VERSION}: basalt needs CUDA 13.0 or newer")
+if(USE_MACA)
+  find_package(CUDAToolkit QUIET)
+  if(NOT DEFINED _gpu_runtime_target)
+    if(TARGET CUDA::cudart)
+      set(_gpu_runtime_target CUDA::cudart)
+    elseif(TARGET maca::mcruntime)
+      set(_gpu_runtime_target maca::mcruntime)
+    endif()
+  endif()
+  if(NOT DEFINED _gpu_blas_target)
+    if(TARGET maca::mcblas)
+      set(_gpu_blas_target maca::mcblas)
+    elseif(TARGET CUDA::cublas)
+      set(_gpu_blas_target CUDA::cublas)
+    endif()
+  endif()
+  if(NOT DEFINED _gpu_blaslt_target)
+    if(TARGET maca::mcblasLt)
+      set(_gpu_blaslt_target maca::mcblasLt)
+    elseif(TARGET CUDA::cublasLt)
+      set(_gpu_blaslt_target CUDA::cublasLt)
+    endif()
+  endif()
+  if(NOT DEFINED _gpu_include_directories AND DEFINED CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES)
+    set(_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  endif()
+  message(STATUS "basalt: MACA backend active (arch=${CMAKE_CUDA_ARCHITECTURES})")
+else()
+  find_package(CUDAToolkit REQUIRED)
+  # Main kernels (NVFP4 tensor cores, TMA, Blackwell instructions) compile for sm_120 only.
+  # When PEER_ADA is enabled, peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally compile
+  # for sm_89 (Ada) so a non-Blackwell card can serve as the expert tier.
+  # cmake/target_arch.cmake has checked CMAKE_CUDA_ARCHITECTURES: one capability, 12.0 or 12.1 (BASALT_CUDA_CC).
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
+    message(FATAL_ERROR "CUDA ${CMAKE_CUDA_COMPILER_VERSION}: basalt needs CUDA 13.0 or newer")
+  endif()
+  message(STATUS "basalt: CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
+  set(_gpu_runtime_target CUDA::cudart)
+  set(_gpu_blas_target CUDA::cublas)
+  set(_gpu_blaslt_target CUDA::cublasLt)
+  set(_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 endif()
-message(STATUS "basalt: CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
-set(_gpu_runtime_target CUDA::cudart)
-set(_gpu_blas_target CUDA::cublas)
-set(_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 
 # MSVC reports __cplusplus as 199711L unless /Zc:__cplusplus is given. cuda.h applies alignas(TENSOR_MAP_ALIGN) to
 # CUtensorMap only when __cplusplus says C++11 or later, so without the option the type keeps the 8-byte alignment

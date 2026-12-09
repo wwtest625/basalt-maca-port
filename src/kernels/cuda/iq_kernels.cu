@@ -18,6 +18,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -776,7 +777,7 @@ __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += basalt_shfl_xor(v, o, 32);
     return v;
 }
 
@@ -1589,7 +1590,7 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
     for (int c = 0; c < NC; ++c) {
         if (EXACT_N || c < n) {
 #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            for (int o = 4; o > 0; o >>= 1) s[c] += basalt_shfl_xor(s[c], o, 32);
         }
     }
 }
@@ -1625,7 +1626,7 @@ __device__ __forceinline__ void row_dot_20_sub16(const uint8_t* row, const block
         if (EXACT_N || c < n) {
             s[c] = __fadd_rn(s[c], s16[c]);
 #pragma unroll
-            for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            for (int o = 8; o > 0; o >>= 1) s[c] += basalt_shfl_xor(s[c], o, 32);
         }
     }
 }
@@ -1679,7 +1680,7 @@ template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>>
 __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                          const block_q8_1* __restrict__ x, float* __restrict__ y,
                                                          int n_in, int n_out, int ncols) {
-    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TY, STAGE_GRID>::value];
+    __shared__ __align__(16) uint32_t s_grid_buf[IqGridWords<TY, STAGE_GRID>::value];
     const uint32_t* s_grid = stage_iq_grid<TY, STAGE_GRID>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 128);
     pdl_wait();   // the grid table above is constant
     const int row = blockIdx.x * 4 + threadIdx.y;
@@ -1757,7 +1758,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
         if (ng <= (int) gridDim.y) pdl_launch_dependents();   // one pass of groups: the dependents wait out one wave
     }
     if (blockIdx.y >= ng) return;
-    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
+    __shared__ __align__(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * GU_ROWS + warp;             // 0 .. 2*n_ff
@@ -1879,7 +1880,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_sx_kernel(const unsigned 
                                                                  float* __restrict__ gate, float* __restrict__ up) {
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
-    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
+    __shared__ __align__(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
     extern __shared__ __align__(16) uint32_t s_x[];
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1964,20 +1965,43 @@ size_t gu_mma_smem(int64_t n_embd) {
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#ifdef USE_MACA
+__device__ __forceinline__ void gm_cp4(void* dst, const void* src) {
+    basalt_cp4(dst, src);  // TODO(MACA-ACCURACY): cp.async -> direct shared store
+}
+#else
 __device__ __forceinline__ void gm_cp4(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src)
                  : "memory");
 }
+#endif
+#ifdef USE_MACA
+__device__ __forceinline__ void gm_commit() { basalt_cp_commit(); }
+#else
 __device__ __forceinline__ void gm_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+#endif
+#ifdef USE_MACA
+template<int N> __device__ __forceinline__ void gm_wait() {
+    basalt_cp_wait();
+}
+#else
 template<int N> __device__ __forceinline__ void gm_wait() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
 }
+#endif
 // d = A (16 x 32 s8, row) * B (32 x 8 s8, col), C = 0: the exact int32 dots
+#ifdef USE_MACA
+__device__ __forceinline__ void gm_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    // TODO(MACA-ACCURACY): scalar s8 mma fallback; replace with mcBLAS/MATLASS before GPU deployment.
+    basalt_mma_s8(d, a, b0, b1);
+}
+#else
 __device__ __forceinline__ void gm_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
 }
+#endif
 // the 4 sign bits of grid word w (0..7) of a sub-block: group w / 2's 7 bits with their parity as bit 7
 // (unpack_ksigns), bits 4 (w & 1) .. 4 (w & 1) + 3
 __device__ __forceinline__ uint32_t gm_sign_nib(uint32_t aux, int w) {
@@ -2176,10 +2200,16 @@ static_assert(kGmCols * M3Cfg<1>::R * 9 * 4 <= M3Cfg<1>::RING && kGmCols * M3Cfg
               "the partial sums reuse the ring");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#ifdef USE_MACA
+__device__ __forceinline__ void gm_cp16(void* dst, const void* src) {
+    basalt_cp16(dst, src);  // TODO(MACA-ACCURACY): cp.async -> direct shared store
+}
+#else
 __device__ __forceinline__ void gm_cp16(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src) : "memory");
 }
+#endif
 // Row `bp` (an IQ3_S block in shared memory, 2-byte aligned), sub-block ib: the signed grid words t and 4 + t (values
 // 4t..4t+3 and 16+4t..16+4t+3, the A fragment's; sign bit v of the sub-block's 32 is value v's), the integer scale
 // and the block scale
@@ -2408,7 +2438,11 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
+#ifdef USE_MACA
+                        ;  // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect)
+#else
             asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#endif
         pdl_wait();
         pdl_launch_dependents();   // the tail wait may start polling the tiers once every block is past its wait
     }
@@ -2623,7 +2657,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
         if (EXACT_N || c < n) {
             s[c] = __fadd_rn(__fadd_rn(a[0][c], a[2][c]), __fadd_rn(a[1][c], a[3][c]));
 #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            for (int o = 4; o > 0; o >>= 1) s[c] += basalt_shfl_xor(s[c], o, 32);
         }
     }
 }
@@ -2646,8 +2680,12 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
     if constexpr (DEP) {
         const int r0 = blockIdx.x * kDownSub8Rows, nr = min(kDownSub8Rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
+#ifdef USE_MACA
+                // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
+#else
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
             asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#endif
         pdl_wait();
         pdl_launch_dependents();
     }

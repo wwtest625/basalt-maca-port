@@ -9,6 +9,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <atomic>
 #include <cstdint>
@@ -53,7 +54,7 @@ __host__ __device__ inline size_t vlevels_bytes(int bpr, int64_t n) { return vti
 
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
-    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
+    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += basalt_shfl_xor(x, offset, WARP);
     return x;
 }
 
@@ -113,9 +114,22 @@ __device__ __forceinline__ float q6k_row_one(const Q6KBlock* __restrict__ w, con
 }
 
 __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#ifdef USE_MACA
+    // MACA scalar fallback: signed byte dot of a's 4 words against the 2 b words.
+    const uint32_t bw[2] = {b0, b1};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int acc = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            acc += static_cast<signed char>((a[i] >> (8*k)) & 0xff) * static_cast<signed char>((bw[i >> 1] >> (8*k)) & 0xff);
+        c[i] = acc;
+    }
+#else
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+#endif
 }
 
 // Copy layout, per tile of 16 rows and quad q of 32-weight groups (groups 4q..4q+3): one uint4 of levels per lane of
@@ -265,7 +279,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
     }
     // the block's column maxima (16 lanes per column) into the histogram
 #pragma unroll
-    for (int o = 8; o; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+    for (int o = 8; o; o >>= 1) vmax = fmaxf(vmax, basalt_shfl_xor(vmax, o, 32));
     if ((lane & 15) == 0 && ocol < NC && vmax > __int_as_float(0xff800000)) {
         const int bin = min(VHIST - 1, max(0, (int) floorf(vmax * VBIN) + VHIST / 2));
         atomicAdd(&vs->hist[ocol][bin], 1u);
@@ -286,7 +300,12 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
+#ifdef USE_MACA
+        // MACA: no __reduce_add_sync -> warp reduction through compat shfl.
+                for (int i = 0; i < VHIST / 32; ++i) tot[i] = basalt_warp_reduce_sum(v[i]);
+#else
         for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+#endif
         unsigned run = 0, row_v = 0;
         int row = -1;
 #pragma unroll
@@ -300,10 +319,10 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
             unsigned suf = row_v;   // this bin's count and those of the bins above it in the row
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+                const unsigned u = basalt_shfl_down(suf, o, 32);
                 if (lane + o < 32) suf += u;
             }
-            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) VKEEP);
+            const unsigned m = basalt_ballot32(run + suf >= (unsigned) VKEEP);
             bin = row * 32 + 31 - __clz((int) m);
         }
         if (lane == 0)   // fewer than VKEEP maxima, or the lowest bin: every row
@@ -360,15 +379,15 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
         int pre = cnt;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int u = __shfl_up_sync(0xffffffffu, pre, o);
+            const int u = basalt_shfl_up(pre, o, 32);
             if (lane >= o) pre += u;
         }
-        const int wtot = __shfl_sync(0xffffffffu, pre, 31);
+        const int wtot = basalt_shfl(pre, 31, 32);
         bool full = false;   // the list cannot take another step
         if (wtot > 0) {
             unsigned base = 0;
             if (lane == 31) base = atomicAdd(&count, (unsigned) wtot);
-            base = __shfl_sync(0xffffffffu, base, 31);
+            base = basalt_shfl(base, 31, 32);
             full = base + (unsigned) wtot > (unsigned) (VLIST - 4 * step);
             base += (unsigned) (pre - cnt);
             for (int b = 0; b < 4; ++b)

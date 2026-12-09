@@ -2,6 +2,7 @@
 #include "basalt/kernels/logprobs.hpp"
 
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <cmath>
 
@@ -22,8 +23,8 @@ __device__ __forceinline__ bool after(float v, int i, float pv, int pi) { return
 // memory. Every thread gets the result.
 __device__ void block_best(float& bv, int& bi, float* s_v, int* s_i, int tid) {
     for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        const float ov = basalt_shfl_xor(bv, o, 32);
+        const int oi = basalt_shfl_xor(bi, o, 32);
         if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
     }
     if ((tid & 31) == 0) { s_v[tid >> 5] = bv; s_i[tid >> 5] = bi; }
@@ -57,7 +58,7 @@ __device__ void chunk_stage(const float* __restrict__ logits, int n_vocab, int t
     } else if (mx > 0.0f) {
         for (int i = tid; i < n; i += kThreads) sum += s_x[i] == mx ? 1.0 : 0.0;
     }
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    for (int o = 16; o > 0; o >>= 1) sum += basalt_shfl_xor(sum, o, 32);
     if ((tid & 31) == 0) s_d[tid >> 5] = sum;
     __syncthreads();
     float* part = scratch + ((size_t) row * row_logprobs_chunks(n_vocab) + chunk) * kPart;

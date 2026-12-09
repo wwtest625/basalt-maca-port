@@ -6,6 +6,7 @@
 #include "basalt/kernels/mhc.hpp"
 
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <stdexcept>
 
@@ -17,7 +18,7 @@ constexpr int kMaxVec = 8;    // float4 per thread: n <= 4 * kMaxVec * kThreads
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += basalt_shfl_xor(v, m, 32);
     return v;
 }
 

@@ -12,6 +12,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <atomic>
 #include <cstdint>
@@ -56,41 +57,85 @@ __host__ __device__ constexpr int fragment_index(int row, int col) {
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ float ex2(float x) {
     float y;
+#ifdef USE_MACA
+        y = exp2f(x);  // TODO(MACA-ACCURACY): ex2.approx -> exp2f
+#else
     asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+#endif
     return y;
 }
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
     uint32_t out;
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): bf16x2 RNE conversion in software; verify on hardware.
+        const __nv_bfloat162 h = __floats2bfloat162_rn(lo, hi);
+        out = *reinterpret_cast<const uint32_t*>(&h);
+#else
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(out) : "r"(__float_as_uint(hi)), "r"(__float_as_uint(lo)));
+#endif
     return out;
 }
 __device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, unsigned a) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+        basalt_ldmatrix2(r0, r1, reinterpret_cast<const void*>((uintptr_t) a));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
+#endif
 }
 __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+        basalt_ldmatrix4(r0, r1, r2, r3, reinterpret_cast<const void*>((uintptr_t) a));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+#endif
 }
 __device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+        basalt_ldmatrix4(r0, r1, r2, r3, reinterpret_cast<const void*>((uintptr_t) a));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+#endif
 }
 __device__ __forceinline__ void mma_bf16(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): scalar bf16 MMA fallback; replace with MATLASS/mcBLAS.
+        const unsigned aw[4] = {a0, a1, a2, a3}, bw[2] = {b0, b1};
+    #pragma unroll
+        for (int i = 0; i < 4; ++i) c[i] += basalt_dot_f16_word(aw[i], bw[i >> 1]);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void mma_tf32(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): scalar TF32 MMA fallback; replace with MATLASS/mcBLAS.
+        const unsigned aw[4] = {a0, a1, a2, a3}, bw[2] = {b0, b1};
+    #pragma unroll
+        for (int i = 0; i < 4; ++i) c[i] += basalt_dot_f16_word(aw[i], bw[i >> 1]);
+#else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src, int bytes) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): cp.async -> direct shared store; no async pipeline.
+        basalt_cp16(dst, src);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+#endif
 }
 // FP32 or BF16 activations (a dense prompt chunk passes BF16 rows, a caller on the FP32 path FP32)
 __device__ __forceinline__ float ld1(const float* p) { return *p; }
@@ -147,7 +192,7 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     for (int r = 0; r < CK; ++r) {
         float sq = v[r] * v[r];
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        for (int o = 16; o > 0; o >>= 1) sq += basalt_shfl_xor(sq, o, 32);
         if (lane == 0) sm.sumsq[warp][r] = sq;
     }
     __syncthreads();
@@ -167,18 +212,18 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     if (tid < CK * G) {
         const int j = tid / CK, i = tid % CK, head = qh + j * HK;
         const int live = min(32, CK * G - 32 * warp);
-        const unsigned mask = live == 32 ? 0xffffffffu : (1u << live) - 1u;
+        const basalt_lane_mask_t mask = live == 32 ? BASALT_FULL_MASK : ((1ull << live) - 1ull);
         const int64_t off = (int64_t) (start + i) * HV + head;
         float g = i < length ? gate[off] : 0.0f;
         sm.beta[j][i] = i < length ? beta[off] : 0.0f;
 #pragma unroll
         for (int o = 1; o < CK; o <<= 1) {
-            const float prev = __shfl_up_sync(mask, g, o, CK);
+            const float prev = basalt_shfl_up(g, o, CK, mask);
             if (i >= o) g += prev;
         }
         sm.prefix[j][i] = g;
         sm.control[j].prefix[i] = ex2(g * kLog2E);
-        const float last = __shfl_sync(mask, g, CK - 1, CK);
+        const float last = basalt_shfl(g, CK - 1, CK, mask);
         sm.control[j].suffix[i] = ex2((last - g) * kLog2E);
     }
     __syncthreads();
@@ -286,9 +331,22 @@ template <int DV> __device__ __forceinline__ int value_index(int row, int col) {
     else return row * DV + col;
 }
 
+#ifdef USE_MACA
+__device__ __forceinline__ void mbar_init(uint64_t* b, unsigned count) {
+    // TODO(MACA-ACCURACY): mbarrier -> block barrier; asynchronous pipeline disabled on MACA.
+    __syncthreads();
+}
+#else
 __device__ __forceinline__ void mbar_init(uint64_t* b, unsigned count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(count) : "memory");
 }
+#endif
+#ifdef USE_MACA
+__device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
+    // TODO(MACA-ACCURACY): mbarrier parity wait -> block barrier.
+    __syncthreads();
+}
+#else
 __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
     asm volatile("{\n"
                  ".reg .pred done;\n"
@@ -299,17 +357,42 @@ __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
                  "r"(parity)
                  : "memory");
 }
+#endif
+#ifdef USE_MACA
+__device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+    // TODO(MACA-ACCURACY): mbarrier arrive -> block barrier.
+    __syncthreads();
+}
+#else
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_addr(b)) : "memory");
 }
+#endif
+#ifdef USE_MACA
+__device__ __forceinline__ void mbar_arrive_cp_async(uint64_t* b) {
+    // TODO(MACA-ACCURACY): cp.async mbarrier arrive -> block barrier.
+    __syncthreads();
+}
+#else
 __device__ __forceinline__ void mbar_arrive_cp_async(uint64_t* b) {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_addr(b)) : "memory");
 }
+#endif
+#ifdef USE_MACA
+__device__ __forceinline__ unsigned movmatrix_t(unsigned pair) {
+    // TODO(MACA-ACCURACY): m8n8 transpose in registers is warp-level; software swap of the two half2 words.
+    const __half2 h = *reinterpret_cast<const __half2*>(&pair);
+    const float2 f = __half22float2(h);
+    const __half2 t = __floats2half2_rn(f.y, f.x);
+    return *reinterpret_cast<const unsigned*>(&t);
+}
+#else
 __device__ __forceinline__ unsigned movmatrix_t(unsigned pair) {
     unsigned v;
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(v) : "r"(pair));
     return v;
 }
+#endif
 // The 8 x 8 transpose of an accumulator pair, FP32 kept: the two 16-bit halves move separately.  Lane (g, t) holding
 // X[g][2t], X[g][2t+1] gets X[2t][g] (lo) and X[2t+1][g] (hi).
 __device__ __forceinline__ void transpose_fp32(float x, float y, float& lo, float& hi) {
@@ -488,7 +571,11 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
             mbar_init(&sm.full[i], 32);   // the producer's cp.async arrivals
             mbar_init(&sm.empty[i], NC);
         }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    #ifdef USE_MACA
+        __syncthreads();  // TODO(MACA-ACCURACY): cluster fence -> block barrier
+#else
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (warp == NC) produce<In, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);

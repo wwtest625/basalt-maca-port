@@ -1,3 +1,4 @@
+#include "basalt/maca/maca_compat.cuh"
 // Exact wide-column (ncols > 8) Q6_K, Q5_K, and Q4_K MMVQ on int8 tensor cores (mma.sync.aligned.m16n8k32.s8).
 //
 // Q6_K: each 256-element block splits into 4 byte-disjoint quarters hs = 0..3 (iqs = 8 * hs + q, q = 0..7),
@@ -296,10 +297,10 @@ native_q45k_mma_wide_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4
                                         mine ? v10_a : 0u, mine ? v10_b : 0u, b0_0, b1_0);
                     detail::wide_mma_s8(d1, mine ? v01_a : 0u, mine ? v01_b : 0u,
                                         mine ? v11_a : 0u, mine ? v11_b : 0u, b0_1, b1_1);
-                    const int d2_0_c0 = __shfl_sync(0xffffffff, d2_0_my, 4 * (2 * t) + q);
-                    const int d2_0_c1 = __shfl_sync(0xffffffff, d2_0_my, 4 * (2 * t + 1) + q);
-                    const int d2_1_c0 = __shfl_sync(0xffffffff, d2_1_my, 4 * (2 * t) + q);
-                    const int d2_1_c1 = __shfl_sync(0xffffffff, d2_1_my, 4 * (2 * t + 1) + q);
+                    const int d2_0_c0 = basalt_shfl(d2_0_my, 4 * (2 * t) + q, 32);
+                    const int d2_0_c1 = basalt_shfl(d2_0_my, 4 * (2 * t + 1) + q, 32);
+                    const int d2_1_c0 = basalt_shfl(d2_1_my, 4 * (2 * t) + q, 32);
+                    const int d2_1_c1 = basalt_shfl(d2_1_my, 4 * (2 * t + 1) + q, 32);
 
                     float sd0 = 0.0f, sm0 = 0.0f;
                     sd0 += d8_0_c0 * (d0[0] * sc0_a); sm0 += d8_0_c0 * (d2_0_c0 * m0_a);

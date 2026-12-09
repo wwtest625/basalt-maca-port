@@ -35,6 +35,7 @@
 
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <climits>
 #include <cmath>
@@ -137,8 +138,8 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
         if (s > bv) { bv = s; best = v; }
     }
     for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-        const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+        const float ov = basalt_shfl_down(bv, off, 32);
+        const int oi = basalt_shfl_down(best, off, 32);
         if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
     }
     __shared__ float sv[32];
@@ -151,8 +152,8 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
         float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
         int wi = lane < nw ? si[lane] : n_vocab;
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
-            const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+            const float ov = basalt_shfl_down(wv, off, 32);
+            const int oi = basalt_shfl_down(wi, off, 32);
             if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
         }
         // A tie between two `-inf` candidates leaves `wi == n_vocab`, and the serial version answered 0.
@@ -213,7 +214,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
     }
     for (; v < n_vocab; v += S) am_take(l[v], v, bv, best);
     for (int off = 16; off > 0; off >>= 1)
-        am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+        am_merge(basalt_shfl_down(bv, off, 32), basalt_shfl_down(best, off, 32), bv, best);
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     if (lane == 0) { sv[warp] = bv; si[warp] = best; }
     __syncthreads();
@@ -221,7 +222,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
         bv = sv[lane];
         best = si[lane];
         for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+            am_merge(basalt_shfl_down(bv, off, 32), basalt_shfl_down(best, off, 32), bv, best);
     }
     asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");   // CTA 0 runs
     if (threadIdx.x == 0) {
@@ -238,7 +239,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
         bv = lane < kAmCtas ? cv[lane] : __int_as_float(0xff800000);
         best = lane < kAmCtas ? ci[lane] : n_vocab;
         for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+            am_merge(basalt_shfl_down(bv, off, 32), basalt_shfl_down(best, off, 32), bv, best);
         if (lane == 0) out[blockIdx.y] = (best < n_vocab) ? best : 0;
     }
 #else
@@ -279,7 +280,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
     }
     for (; v < n_vocab; v += S) am_take(l[v], v, bv, best);
     for (int off = 16; off > 0; off >>= 1)
-        am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+        am_merge(basalt_shfl_down(bv, off, 32), basalt_shfl_down(best, off, 32), bv, best);
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     if (lane == 0) { sv[warp] = bv; si[warp] = best; }
     __syncthreads();
@@ -287,7 +288,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
         bv = sv[lane];
         best = si[lane];
         for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+            am_merge(basalt_shfl_down(bv, off, 32), basalt_shfl_down(best, off, 32), bv, best);
     }
     asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
     if (threadIdx.x == 0) {
@@ -304,7 +305,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
         bv = lane < kAmCtas ? cv[lane] : __int_as_float(0xff800000);
         best = lane < kAmCtas ? ci[lane] : n_vocab;
         for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+            am_merge(basalt_shfl_down(bv, off, 32), basalt_shfl_down(best, off, 32), bv, best);
         if (lane == 0) pick = (best < n_vocab) ? best : 0;
     }
     __syncthreads();
@@ -313,7 +314,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
     const float m = l[id];
     float s = 0.0f;
     for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    for (int o = 16; o > 0; o >>= 1) s += basalt_shfl_xor(s, o, 32);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -337,7 +338,11 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
 // nothing yields the SENTINEL (-inf, n_vocab), stored as id 0.
 
 constexpr int kSelMax = kSamplerNarrowMax;   // the widest list the top_k kernels keep; a longer one takes the wide path
+#ifdef USE_MACA
+constexpr basalt_lane_mask_t kFullMask = BASALT_FULL_MASK;
+#else
 constexpr unsigned kFullMask = 0xFFFFFFFFu;
+#endif
 
 // the list length: top_k as given, 0 (off) the whole vocabulary, never more than the vocabulary
 __host__ __device__ __forceinline__ int sampled_k(int top_k, int n_vocab) {
@@ -355,8 +360,8 @@ __device__ __forceinline__ void take_first(float& bv, int& bi, float ov, int oi)
 __device__ __forceinline__ void warp_first(float& bv, int& bi) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(kFullMask, bv, off);
-        const int oi = __shfl_xor_sync(kFullMask, bi, off);
+        const float ov = basalt_shfl_xor(bv, off, 32);
+        const int oi = basalt_shfl_xor(bi, off, 32);
         take_first(bv, bi, ov, oi);
     }
 }
@@ -417,7 +422,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
         __syncwarp();
         double sum = 0.0;
         if (lane == 0) for (int i = 0; i < n; ++i) sum += scr[i];
-        sum = __shfl_sync(kFullMask, sum, 0);
+        sum = basalt_shfl(sum, 0, 32);
         __syncwarp();
         for (int i = lane; i < n; i += 32) scr[i] = scr[i] / sum;
         __syncwarp();
@@ -429,7 +434,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
             for (int i = p.min_keep; i < n_keep; ++i)
                 if ((float) scr[i] < thresh) { n_keep = i; break; }
         }
-        n_keep = __shfl_sync(kFullMask, n_keep, 0);
+        n_keep = basalt_shfl(n_keep, 0, 32);
     }
     if (p.tfs_z > 0.0f && p.tfs_z < 1.0f && n_keep > 2) {
         softmax_into(n_keep);
@@ -445,7 +450,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
                 }
             }
         }
-        n_keep = __shfl_sync(kFullMask, n_keep, 0);
+        n_keep = basalt_shfl(n_keep, 0, 32);
     }
     if (p.typical_p > 0.0f && p.typical_p < 1.0f && n_keep > 1) {
         softmax_into(n_keep);
@@ -479,7 +484,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
                 if (kept[i]) { x[j] = x[i]; ids[j] = ids[i]; ++j; }
             n_keep = j;
         }
-        n_keep = __shfl_sync(kFullMask, n_keep, 0);
+        n_keep = basalt_shfl(n_keep, 0, 32);
     }
     return n_keep;
 }
@@ -499,7 +504,7 @@ __device__ __forceinline__ int tail_xtc(float* x, int* ids, int n_keep, const Sa
     __syncwarp();
     double sum = 0.0;
     if (lane == 0) for (int i = 0; i < n_keep; ++i) sum += scr[i];
-    sum = __shfl_sync(kFullMask, sum, 0);
+    sum = basalt_shfl(sum, 0, 32);
     __syncwarp();
     for (int i = lane; i < n_keep; i += 32) scr[i] = scr[i] / sum;
     __syncwarp();
@@ -512,7 +517,7 @@ __device__ __forceinline__ int tail_xtc(float* x, int* ids, int n_keep, const Sa
             n_keep -= pos_last;
         }
     }
-    n_keep = __shfl_sync(kFullMask, n_keep, 0);
+    n_keep = basalt_shfl(n_keep, 0, 32);
     __syncwarp();
     return n_keep;
 }
@@ -534,7 +539,7 @@ __device__ __forceinline__ void tail_temp_stage(float* x, int n_keep, const Samp
         __syncwarp();
         double sum = 0.0;
         if (lane == 0) for (int i = 0; i < n_keep; ++i) sum += scr[i];
-        sum = __shfl_sync(kFullMask, sum, 0);
+        sum = basalt_shfl(sum, 0, 32);
         __syncwarp();
         double entropy = 0.0;
         if (lane == 0)
@@ -542,7 +547,7 @@ __device__ __forceinline__ void tail_temp_stage(float* x, int n_keep, const Samp
                 const double q = scr[i] / sum;
                 entropy -= q * ::log(q);
             }
-        entropy = __shfl_sync(kFullMask, entropy, 0);
+        entropy = basalt_shfl(entropy, 0, 32);
         const float normalized = (float) entropy / logf((float) n_keep);   // max_entropy = -log(1/n_keep)
         const float dyn = p.dyna_low + (p.dyna_high - p.dyna_low) * powf(normalized, p.dyna_exp);
         scale = 1.0f / fmaxf(dyn, 1e-6f);
@@ -582,7 +587,7 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
         double sum = 0.0;
         if (lane == 0)
             for (int i = 0; i < n_keep; ++i) sum += ex[i];
-        sum = __shfl_sync(kFullMask, sum, 0);
+        sum = basalt_shfl(sum, 0, 32);
         __syncwarp();
         for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
         __syncwarp();
@@ -594,7 +599,7 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
                 if (cum >= (double) p.top_p) { cut = i + 1; break; }
             }
         }
-        cut = __shfl_sync(kFullMask, cut, 0);
+        cut = basalt_shfl(cut, 0, 32);
         if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut < n_keep ? cut : n_keep;
         __syncwarp();                            // `ex` is written again below
@@ -617,7 +622,7 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     double sum = 0.0;
     if (lane == 0)
         for (int i = 0; i < n_keep; ++i) sum += ex[i];
-    sum = __shfl_sync(kFullMask, sum, 0);
+    sum = basalt_shfl(sum, 0, 32);
     __syncwarp();
     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
     __syncwarp();
@@ -698,8 +703,8 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
         }
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-            const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+            const float ov = basalt_shfl_down(bv, off, 32);
+            const int oi = basalt_shfl_down(best, off, 32);
             if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
         }
         if (lane == 0) { sv[warp] = bv; si[warp] = best; }
@@ -709,8 +714,8 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
             float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
             int wi = lane < nw ? si[lane] : n_vocab;
             for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
-                const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+                const float ov = basalt_shfl_down(wv, off, 32);
+                const int oi = basalt_shfl_down(wi, off, 32);
                 if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
             }
             if (lane == 0) { sel_ids[i] = (wi < n_vocab) ? wi : 0; sel_logit[i] = wv; }
@@ -1017,7 +1022,7 @@ __device__ __forceinline__ bool cand_first(const Cand& a, const Cand& b) {
 }
 
 __device__ __forceinline__ Cand cand_shfl_xor(const Cand& c, int m) {
-    return {__shfl_xor_sync(kFullMask, c.v, m), __shfl_xor_sync(kFullMask, c.id, m)};
+    return {basalt_shfl_xor(c.v, m, 32), basalt_shfl_xor(c.id, m, 32)};
 }
 
 // one compare-exchange step against the lane `stride` away: the lane keeps the first of the pair when `keep_first`
@@ -1045,7 +1050,7 @@ __device__ __forceinline__ Cand warp_sort32(Cand c) {
 // sequence, which the half-cleaners then sort
 __device__ __forceinline__ Cand warp_merge32(const Cand& a, const Cand& b) {
     const int lane = (int) (threadIdx.x & 31);
-    const Cand rb = {__shfl_sync(kFullMask, b.v, 31 - lane), __shfl_sync(kFullMask, b.id, 31 - lane)};
+    const Cand rb = {basalt_shfl(b.v, 31 - lane, 32), basalt_shfl(b.id, 31 - lane, 32)};
     Cand c = cand_first(rb, a) ? rb : a;
 #pragma unroll
     for (int stride = 16; stride > 0; stride >>= 1) c = cand_exchange(c, stride, (lane & stride) == 0);
@@ -1070,8 +1075,14 @@ __device__ __forceinline__ Cand warp_merge_tree(Cand (&c)[n]) {
 // (the `top_ids` loop, lane 0's `ordered_scan`), and nothing reconverges them first; compute-sanitizer's synccheck
 // reports lanes of warp 0 arriving apart.  The non-aligned form is defined for divergent lanes and orders memory
 // the same way.
+#ifdef USE_MACA
+// MACA has 64-thread wavefronts: the two 32-lane sub-warps of sampled_tail_pair are one wavefront,
+// so a full-mask __syncwarp() is the exact equivalent of the NVIDIA 64-thread named barrier.
+__device__ __forceinline__ void tail_pair_sync() { __syncwarp(BASALT_FULL_MASK); }
+#else
 constexpr int kTailBarrier = 1;
 __device__ __forceinline__ void tail_pair_sync() { asm volatile("barrier.sync %0, 64;" ::"n"(kTailBarrier) : "memory"); }
+#endif
 
 struct TailShared {
     double e1[kSortSpan];                    // top_p's terms, then its quotients
@@ -1089,7 +1100,7 @@ __device__ __forceinline__ float warp_sort32_values(float v) {
     for (int size = 2; size <= 32; size <<= 1) {
 #pragma unroll
         for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            const float o = __shfl_xor_sync(kFullMask, v, stride);
+            const float o = basalt_shfl_xor(v, stride, 32);
             const bool keep_max = ((lane & stride) == 0) == (size == 32 || (lane & size) == 0);
             v = keep_max ? fmaxf(v, o) : fminf(v, o);
         }
@@ -1115,21 +1126,21 @@ __device__ __forceinline__ Cand warp_first_k(Cand (&c)[kSortPer], int k, int n_v
     auto live_count = [&](float tau) {
         int n = 0;
 #pragma unroll
-        for (int j = 0; j < kSortPer; ++j) n += __popc(__ballot_sync(kFullMask, cand_live(c[j], tau)));
+        for (int j = 0; j < kSortPer; ++j) n += __popc(basalt_ballot32(cand_live(c[j], tau)));
         return n;
     };
     int lo = 0, hi = k - 1;
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
-        if (live_count(__shfl_sync(kFullMask, sm, mid)) >= k) hi = mid;
+        if (live_count(basalt_shfl(sm, mid, 32)) >= k) hi = mid;
         else lo = mid + 1;
     }
-    const float tau = __shfl_sync(kFullMask, sm, lo);
+    const float tau = basalt_shfl(sm, lo, 32);
     unsigned bal[kSortPer];
     int total = 0;
 #pragma unroll
     for (int j = 0; j < kSortPer; ++j) {
-        bal[j] = __ballot_sync(kFullMask, cand_live(c[j], tau));
+        bal[j] = basalt_ballot32(cand_live(c[j], tau));
         total += __popc(bal[j]);
     }
     if (total <= kSortSpan) {
@@ -1206,7 +1217,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
         __syncwarp();
         double sum = 0.0;
         if (lane == 0) ordered_scan(ts.e1, n_keep, [&](int, double acc) { sum = acc; return false; });
-        sum = __shfl_sync(kFullMask, sum, 0);
+        sum = basalt_shfl(sum, 0, 32);
         if (mine) ts.e1[lane] = ts.e1[lane] / sum;
         __syncwarp();
         int cut = k;
@@ -1215,13 +1226,13 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
                 if (cut == k && cum >= (double) p.top_p) cut = i + 1;
                 return cut != k;
             });
-        cut = __shfl_sync(kFullMask, cut, 0);
+        cut = basalt_shfl(cut, 0, 32);
         if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut < n_keep ? cut : n_keep;
     }
     if (p.min_p > 0.0f) {
         const float thresh = ts.x[0] + logf(p.min_p);
-        const unsigned below = __ballot_sync(kFullMask, mine && lane < n_keep && ts.x[lane] < thresh);
+        const unsigned below = basalt_ballot32(mine && lane < n_keep && ts.x[lane] < thresh);
         const int first = below ? __ffs(below) - 1 : k;
         if (first < n_keep) n_keep = first;
     }
@@ -1577,17 +1588,17 @@ sampler_wide_scan_kernel(const double* __restrict__ part, double* __restrict__ p
     double incl = v;
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
-        const double o = __shfl_up_sync(kFullMask, incl, off);
+        const double o = basalt_shfl_up(incl, off, 32);
         if (lane >= off) incl = incl + o;
     }
-    const double lane_excl = __shfl_up_sync(kFullMask, incl, 1);
+    const double lane_excl = basalt_shfl_up(incl, 1, 32);
     if (lane == 31) warp_incl[w] = incl;
     __syncthreads();
     if (w == 0) {
         double x = warp_incl[lane];
 #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {
-            const double o = __shfl_up_sync(kFullMask, x, off);
+            const double o = basalt_shfl_up(x, off, 32);
             if (lane >= off) x = x + o;
         }
         warp_incl[lane] = x;

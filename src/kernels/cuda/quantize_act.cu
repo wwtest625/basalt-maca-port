@@ -23,6 +23,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <cmath>
 #include <cstdio>
@@ -84,7 +85,7 @@ __global__ void quantize_q8_0_scaled_warp_kernel(const float* __restrict__ x, ui
     const float xv = x[b * QK8_0 + lane];
     float amax = fabsf(xv);
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, basalt_shfl_xor(amax, o, 32));
     const float s = amax > 0.f ? amax / 127.f : 0.f;
     const float inv = s > 0.f ? 1.f / s : 0.f;
     uint8_t* out = blocks + b * 34;

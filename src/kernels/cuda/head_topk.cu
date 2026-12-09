@@ -11,6 +11,7 @@
 #include <cub/warp/warp_merge_sort.cuh>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <climits>
 #include <cstdint>
@@ -26,27 +27,61 @@ constexpr int kMergeThreads = 256, kMergeItems = 2;
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void cp_async_ca(void* dst, const void* src, int bytes) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): cp.async -> direct shared store.
+        basalt_cp16(dst, src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+#endif
 }
 __device__ __forceinline__ void cp_async_cg(void* dst, const void* src) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): cp.async -> direct shared store.
+        basalt_cp16(dst, src);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
+#endif
 }
+#ifdef USE_MACA
+__device__ __forceinline__ void cp_commit() { basalt_cp_commit(); }
+#else
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+#endif
+#ifdef USE_MACA
+__device__ __forceinline__ void cp_wait_all() { basalt_cp_wait(); }
+#else
 __device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+#endif
 __device__ __forceinline__ void ldmatrix_x4(unsigned& a, unsigned& b, unsigned& c, unsigned& d, unsigned addr) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+        basalt_ldmatrix4(a, b, c, d, reinterpret_cast<const void*>((uintptr_t) addr));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
                  : "r"(addr));
+#endif
 }
 __device__ __forceinline__ void ldmatrix_x2(unsigned& a, unsigned& b, unsigned addr) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+        basalt_ldmatrix2(a, b, reinterpret_cast<const void*>((uintptr_t) addr));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(a), "=r"(b) : "r"(addr));
+#endif
 }
 __device__ __forceinline__ void mma_bf16(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): scalar bf16 MMA fallback; replace with MATLASS/mcBLAS.
+        const unsigned aw[4] = {a0, a1, a2, a3};
+        basalt_mma_f16(c, aw, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 
 // larger scores win, ties prefer lower ids; key 0 is below every score/id pair

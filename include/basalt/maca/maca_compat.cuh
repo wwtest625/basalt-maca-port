@@ -1,0 +1,194 @@
+// include/basalt/maca/maca_compat.cuh - Cross-architecture Warp & MACA compatibility primitives.
+//
+// NVIDIA GPUs execute 32 threads per warp (mask 0xffffffffU), while MetaX MACA GPUs natively execute
+// 64 threads per wavefront/warp (mask 0xffffffffffffffffULL). All warp-level shuffles, ballots, and
+// reductions should go through these helpers rather than hardcoding 32 or 0xffffffff.
+#pragma once
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#endif
+
+#ifdef USE_MACA
+#define BASALT_WARP_SIZE 64
+#define BASALT_FULL_MASK 0xffffffffffffffffULL
+using basalt_lane_mask_t = uint64_t;
+#else
+#define BASALT_WARP_SIZE 32
+#define BASALT_FULL_MASK 0xffffffffU
+using basalt_lane_mask_t = uint32_t;
+#endif
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+
+template <typename T>
+__device__ __forceinline__ T basalt_shfl_xor(T val, int lane_mask, int width = BASALT_WARP_SIZE,
+                                             basalt_lane_mask_t mask = BASALT_FULL_MASK) {
+    return __shfl_xor_sync(mask, val, lane_mask, width);
+}
+
+template <typename T>
+__device__ __forceinline__ T basalt_shfl_down(T val, unsigned int delta, int width = BASALT_WARP_SIZE,
+                                              basalt_lane_mask_t mask = BASALT_FULL_MASK) {
+    return __shfl_down_sync(mask, val, delta, width);
+}
+
+template <typename T>
+__device__ __forceinline__ T basalt_shfl_up(T val, unsigned int delta, int width = BASALT_WARP_SIZE,
+                                            basalt_lane_mask_t mask = BASALT_FULL_MASK) {
+    return __shfl_up_sync(mask, val, delta, width);
+}
+
+template <typename T>
+__device__ __forceinline__ T basalt_shfl(T val, int src_lane, int width = BASALT_WARP_SIZE,
+                                         basalt_lane_mask_t mask = BASALT_FULL_MASK) {
+    return __shfl_sync(mask, val, src_lane, width);
+}
+
+__device__ __forceinline__ basalt_lane_mask_t basalt_ballot(int predicate,
+                                                            basalt_lane_mask_t mask = BASALT_FULL_MASK) {
+    return static_cast<basalt_lane_mask_t>(__ballot_sync(mask, predicate));
+}
+
+// A 32-bit ballot for algorithms that partition a MACA 64-thread wavefront into two logical 32-lane
+// sub-warps (lane = threadIdx.x & 31).  The shift selects the calling sub-warp's half of the 64-bit
+// ballot so bit i keeps the CUDA meaning "lane i of my warp voted true".
+__device__ __forceinline__ uint32_t basalt_ballot32(int predicate) {
+#ifdef USE_MACA
+    return static_cast<uint32_t>(__ballot_sync(BASALT_FULL_MASK, predicate) >> (threadIdx.x & 32));
+#else
+    return __ballot_sync(0xffffffffU, predicate);
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ T basalt_warp_reduce_sum(T val) {
+#pragma unroll
+    for (int offset = BASALT_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        val += basalt_shfl_xor(val, offset, BASALT_WARP_SIZE);
+    }
+    return val;
+}
+
+template <typename T>
+__device__ __forceinline__ T basalt_warp_reduce_max(T val) {
+#pragma unroll
+    for (int offset = BASALT_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        const T other = basalt_shfl_xor(val, offset, BASALT_WARP_SIZE);
+        val = other > val ? other : val;
+    }
+    return val;
+}
+
+// Logical 32-lane sub-warp reductions: safe on both 32-thread CUDA warps and 64-thread MACA wavefronts
+// where algorithms partition data into 32-element tiles (e.g., Q8_0 / K-quant blocks).
+template <typename T>
+__device__ __forceinline__ T basalt_subwarp32_reduce_sum(T val) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += basalt_shfl_xor(val, offset, 32);
+    }
+    return val;
+}
+
+template <typename T>
+__device__ __forceinline__ T basalt_subwarp32_reduce_max(T val) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const T other = basalt_shfl_xor(val, offset, 32);
+        val = other > val ? other : val;
+    }
+    return val;
+}
+
+#endif  // __CUDACC__ || __HIPCC__
+
+#ifdef USE_MACA
+#define BASALT_MACA_UNSUPPORTED(feature) \
+    throw std::runtime_error(std::string("basalt[MACA]: unsupported feature: ") + (feature))
+#else
+#define BASALT_MACA_UNSUPPORTED(feature) ((void)0)
+#endif
+
+// ---------------------------------------------------------------------------
+// MACA fallbacks for NVIDIA tensor-core / async-copy PTX.
+// These are COMPILE-THROUGH substitutes, NOT numerically equivalent to warp-
+// cooperative MMA or cp.async pipelines.  Every use is registered in
+// /home/maca_accuracy_todo.md as a TODO(MACA-ACCURACY) item and must be
+// replaced with mcBLAS / mcBLASLt / mcFlashAttn / MATLASS before GPU deployment.
+// ---------------------------------------------------------------------------
+#ifdef USE_MACA
+
+// Byte-wise signed dot (s8 x s8) into an int accumulator word (4 bytes).
+__device__ __forceinline__ int basalt_dot_s8_s8_word(unsigned a, unsigned b) {
+    int acc = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+        acc += static_cast<signed char>((a >> (8*k)) & 0xff) * static_cast<signed char>((b >> (8*k)) & 0xff);
+    return acc;
+}
+
+// Byte-wise unsigned A x signed B dot into an int accumulator word.
+__device__ __forceinline__ int basalt_dot_u8_s8_word(unsigned a, unsigned b) {
+    int acc = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+        acc += static_cast<unsigned char>((a >> (8*k)) & 0xff) * static_cast<signed char>((b >> (8*k)) & 0xff);
+    return acc;
+}
+
+// Generic m16n8k32 s8.s8.s32 shapes used across mmvq/iq/tile kernels: 4 A words x 2 B words -> 4 ints.
+__device__ __forceinline__ void basalt_mma_s8(int (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    const unsigned bw[2] = {b0, b1};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) c[i] += basalt_dot_s8_s8_word(a[i], bw[i >> 1]);
+}
+__device__ __forceinline__ void basalt_mma_u8s8(int (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    const unsigned bw[2] = {b0, b1};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) c[i] += basalt_dot_u8_s8_word(a[i], bw[i >> 1]);
+}
+
+// fp16 / bf16 packed-word dot into fp32 accumulators (compile-through fallback for mma f16/bf16.f32).
+__device__ __forceinline__ float basalt_dot_f16_word(unsigned a, unsigned b) {
+    const __half2 ah = *reinterpret_cast<const __half2*>(&a);
+    const __half2 bh = *reinterpret_cast<const __half2*>(&b);
+    const float2 av = __half22float2(ah), bv = __half22float2(bh);
+    return av.x * bv.x + av.y * bv.y;
+}
+__device__ __forceinline__ void basalt_mma_f16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    const unsigned bw[2] = {b0, b1};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) c[i] += basalt_dot_f16_word(a[i], bw[i >> 1]);
+}
+
+// ldmatrix-style shared reads: pack the first 4 half2 words of p into the output registers.
+__device__ __forceinline__ void basalt_ldmatrix2(unsigned& r0, unsigned& r1, const void* p) {
+    r0 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p));
+    r1 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 1);
+}
+__device__ __forceinline__ void basalt_ldmatrix4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+    basalt_ldmatrix2(r0, r1, p);
+    r2 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 2);
+    r3 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 3);
+}
+
+// cp.async-style copies: direct shared stores; synchronize at stage boundaries via __syncthreads().
+__device__ __forceinline__ void basalt_cp16(void* dst, const void* src) {
+    *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(src);
+}
+__device__ __forceinline__ void basalt_cp8(void* dst, const void* src) {
+    *reinterpret_cast<float2*>(dst) = *reinterpret_cast<const float2*>(src);
+}
+__device__ __forceinline__ void basalt_cp4(void* dst, const void* src) {
+    *reinterpret_cast<unsigned*>(dst) = *reinterpret_cast<const unsigned*>(src);
+}
+__device__ __forceinline__ void basalt_cp_commit() { __syncthreads(); }
+__device__ __forceinline__ void basalt_cp_wait() { __syncthreads(); }
+
+#endif  // USE_MACA

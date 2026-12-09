@@ -12,6 +12,8 @@
 // prmt's sign-replicating mode instead of the SIMD compare and subtract.
 #pragma once
 
+#include "basalt/maca/maca_compat.cuh"
+
 namespace gu2 {
 
 __device__ __forceinline__ uint32_t ldw(const uint8_t* p) { return __ldg((const unsigned int*) p); }
@@ -33,7 +35,18 @@ __device__ __forceinline__ void int2_at(const uint8_t* p, uint32_t& v0, uint32_t
 // each byte's top bit over the whole byte (__byte_perm takes 3-bit selectors only)
 __device__ __forceinline__ uint32_t prmt_sign(uint32_t x) {
     uint32_t r;
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): PRMT 0xba98 sign-replicates each byte of x (0x80.. -> 0xff, else 0x00).
+    // MACA has no prmt.b32; this software form must be verified byte-for-byte on real hardware.
+    r = 0;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const unsigned byte = (x >> (8*b)) & 0xffu;
+        r |= (byte & 0x80u ? 0xffu : 0x00u) << (8*b);
+    }
+#else
     asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(r) : "r"(x));
+#endif
     return r;
 }
 // sign byte s (bit j: value j negative): byte j of m0 all ones for bits 0..3, of m1 for bits 4..7
@@ -353,7 +366,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
             if (c < n) {
                 float d, f;
                 F::apply(w2, xc[c] + k2, d, f);
-                const float dB = __shfl_down_sync(0xffffffffu, d, 16), fB = __shfl_down_sync(0xffffffffu, f, 16);
+                const float dB = basalt_shfl_down(d, 16, 32), fB = basalt_shfl_down(f, 16, 32);
                 if (lane < 16) {
                     sA[c] = __fmaf_rn(d, f, sA[c]);
                     sB[c] = __fmaf_rn(dB, fB, sB[c]);
@@ -441,7 +454,7 @@ native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
     pdl_launch_dependents();   // the down kernel may start (it waits for this grid; a no-op on a build below sm_90)
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
-    __shared__ alignas(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
+    __shared__ __align__(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
     const uint32_t* s_grid = gu2::stage_grid<TG>(s_grid_buf, threadIdx.x);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * GU2_ROWS + 2 * warp;          // rows row, row + 1: both gate or both up
@@ -469,7 +482,11 @@ __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc =
 __device__ __forceinline__ void pdl_trigger() { pdl_launch_dependents(); }   // a no-op on a build below sm_90
 
 __device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
+#else
     for (int o = tid * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#endif
 }
 
 // swiglu_q8_1_entries_kernel's body after the wait

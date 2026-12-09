@@ -1,4 +1,6 @@
 #pragma once
+
+#include "basalt/maca/maca_compat.cuh"
 // Grouped expert stage functions at 2304 x 1152 that stream the weights through shared memory. NVFP4 gate/up (type 40) sums
 // exact int32 sub-block dots on mma.m16n8k16.s32.s8.s8.s32 in row_dot_sub8's tree order (v1's bits at every row count).
 // MXFP8 (type 46) and NVFP4 down sum each 32-value block on two mma.m16n8k16.f32.f16.f16.f32 from zero on exact f16 forms
@@ -22,9 +24,15 @@ __device__ __forceinline__ uint32_t nvfp4_frag_s8(const block_nvfp4* b, int iqs,
 }
 
 __device__ __forceinline__ void mma_s8_k16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): NVFP4 s8 mma -> scalar dot; replace with MATLASS FP4 or stub supports_fp4=false.
+        { const unsigned aw[4] = {a0, a1, a0, a1}; const unsigned bw[2] = {b0, b0};
+          basalt_mma_s8(d, aw, b0, b0); }
+#else
     asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(b0), "r"(0));
+#endif
 }
 #endif
 
@@ -51,18 +59,37 @@ constexpr size_t kNvSmemBytes = (size_t) kNvStages<GU> * kNvTileBytes<TY, K> + (
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ unsigned gu_su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void gu_mb_wait(unsigned long long* b, unsigned phase) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): mbarrier parity wait -> block barrier.
+        __syncthreads();
+#else
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(gu_su(b)), "r"(phase), "r"(0x989680u) : "memory");
+#endif
 }
 // thread 0: `bytes` from `src` into `dst`, completing on `bar`
 __device__ __forceinline__ void tile_load(uint8_t* dst, unsigned long long* bar, const uint8_t* src, unsigned bytes) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): mbarrier expect_tx -> block barrier.
+        __syncthreads();
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(gu_su(bar)), "r"(bytes) : "memory");
+#endif
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): TMA bulk copy -> direct memcpy (no async pipeline).
+        memcpy(dst, src, bytes);
+#else
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  ::"r"(gu_su(dst)), "l"(src), "r"(bytes), "r"(gu_su(bar)) : "memory");
+#endif
 }
 // thread 0: `bytes` from `src` into L2
 __device__ __forceinline__ void tile_prefetch(const uint8_t* src, unsigned bytes) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
+#else
     asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"(bytes) : "memory");
+#endif
 }
 #endif
 
@@ -175,9 +202,16 @@ __device__ __forceinline__ void mx_cols_load(MxCols<K, CT>& x, const block_q8_1*
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mma_f16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): NVFP4/MXFP8 f16 mma -> scalar dot; replace with MATLASS/mcBLAS.
+        const unsigned bw[2] = {b0, b1};
+    #pragma unroll
+        for (int i = 0; i < 4; ++i) d[i] = c[i] + basalt_dot_f16_word(a[i], bw[i >> 1]);
+#else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
         : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+#endif
 }
 // two E4M3 codes (the low 16 bits) as an f16 pair, exactly
 __device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
@@ -295,7 +329,11 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
         int v = tid < ng ? (grp_start[tid + 1] - grp_start[tid] + C - 1) / C * nx : 0;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
+#ifdef USE_MACA
+                        const int u = basalt_shfl_up(v, o, 32);
+#else
             const int u = __shfl_up_sync(0xffffffffu, v, o);
+#endif
             if (lane >= o) v += u;
         }
         if (lane == 31) s_wsum[wp] = v;
@@ -338,8 +376,17 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
         }
     };
     if (tid == 0 && i0 < i1) {
+#ifdef USE_MACA
+                // TODO(MACA-ACCURACY): mbarrier init -> block barrier.
+                __syncthreads();
+#else
         for (int j = 0; j < NS; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(gu_su(&bar[j])) : "memory");
+#endif
+#ifdef USE_MACA
+                __syncthreads();  // TODO(MACA-ACCURACY): cluster fence -> block barrier
+#else
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
         for (int j = 0; j < NS && i0 + j < i1; ++j) request(i0 + j, j);
     }
     if constexpr (DEP) {

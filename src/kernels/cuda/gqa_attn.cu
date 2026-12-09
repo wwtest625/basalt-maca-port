@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -32,7 +33,7 @@ void check(const char* what) {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += basalt_shfl_xor(v, o, 32);
     return v;
 }
 
@@ -162,39 +163,102 @@ int decode_splits(int64_t n_chunks) { return (int) std::max<int64_t>(1, std::min
 // ---------------------------------------------------------------- prompt: shared helpers
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, const void* p) {
+#ifdef USE_MACA
+    r0 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p));
+        r1 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 1);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(smem_u32(p)));
+#endif
 }
 __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+#ifdef USE_MACA
+    r0 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p));
+        r1 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 1);
+        r2 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 2);
+        r3 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 3);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_u32(p)));
+#endif
 }
 __device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+#ifdef USE_MACA
+    r0 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p));
+        r1 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 1);
+        r2 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 2);
+        r3 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 3);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_u32(p)));
+#endif
 }
 __device__ __forceinline__ void mma16816(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
+#ifdef USE_MACA
+    // MACA scalar fallback: pairwise fp16 dot of the packed words into each accumulator.
+        const unsigned aw[4] = {a0, a1, a2, a3}, bw[2] = {b0, b1};
+    #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __half2 ah = *reinterpret_cast<const __half2*>(&aw[i]);
+            const __half2 bh = *reinterpret_cast<const __half2*>(&bw[i >> 1]);
+            const float2 av = __half22float2(ah), bv = __half22float2(bh);
+            c[i] += av.x * bv.x + av.y * bv.y;
+        }
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void mma16816_h(unsigned (&c)[2], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                            unsigned b1) {
+#ifdef USE_MACA
+    // MACA scalar fallback: fp16 accumulate, stored back as packed half2.
+        const unsigned aw[4] = {a0, a1, a2, a3}, bw[2] = {b0, b1};
+    #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const __half2 ah = *reinterpret_cast<const __half2*>(&aw[2*i]);
+            const __half2 bh = *reinterpret_cast<const __half2*>(&bw[i]);
+            const float2 av = __half22float2(ah), bv = __half22float2(bh);
+            const float2 cv = __half22float2(*reinterpret_cast<const __half2*>(&c[i]));
+            const __half2 rh = __floats2half2_rn(cv.x + av.x*bv.x, cv.y + av.y*bv.y);
+            c[i] = *reinterpret_cast<const unsigned*>(&rh);
+        }
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
                  : "+r"(c[0]), "+r"(c[1])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void mma16832_s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                             unsigned b1) {
+#ifdef USE_MACA
+    // MACA scalar fallback: signed byte dot into each int accumulator.
+        const unsigned aw[4] = {a0, a1, a2, a3}, bw[2] = {b0, b1};
+    #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int acc = c[i];
+    #pragma unroll
+            for (int k = 0; k < 4; ++k)
+                acc += static_cast<signed char>((aw[i] >> (8*k)) & 0xff) * static_cast<signed char>((bw[i >> 1] >> (8*k)) & 0xff);
+            c[i] = acc;
+        }
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void* p) {
+#ifdef USE_MACA
+    r0 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p));
+        r1 = *reinterpret_cast<const unsigned*>(static_cast<const __half2*>(p) + 1);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(smem_u32(p)));
+#endif
 }
 
 // ---------------------------------------------------------------- decode on the tensor cores
@@ -539,8 +603,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                     }
 #pragma unroll
                 for (int o = 1; o <= 2; o <<= 1) {
-                    mxa = fmaxf(mxa, __shfl_xor_sync(0xffffffffu, mxa, o));
-                    mxb = fmaxf(mxb, __shfl_xor_sync(0xffffffffu, mxb, o));
+                    mxa = fmaxf(mxa, basalt_shfl_xor(mxa, o, 32));
+                    mxb = fmaxf(mxb, basalt_shfl_xor(mxb, o, 32));
                 }
                 const float mna = fmaxf(rmr[0], mxa), mnb = fmaxf(rmr[1], mxb);
 #pragma unroll
@@ -557,8 +621,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                     for (int e = 0; e < 2; ++e) {
                         const float u0 = s[0][2 * hr + e] + s[2][2 * hr + e], u1 = s[1][2 * hr + e] + s[3][2 * hr + e];
                         w[e] = u0 + u1;
-                        w[e] += __shfl_xor_sync(0xffffffffu, w[e], 2);
-                        w[e] += __shfl_xor_sync(0xffffffffu, w[e], 1);
+                        w[e] += basalt_shfl_xor(w[e], 2, 32);
+                        w[e] += basalt_shfl_xor(w[e], 1, 32);
                     }
                     l[hr] = w[0] + w[1];
                 }
@@ -624,7 +688,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                     mx = fmaxf(mx, pv[u]);
                 }
 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+                for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, basalt_shfl_xor(mx, o, 32));
                 const float mold = st_smem.rm[i], mnew = fmaxf(mold, mx);
                 __syncwarp();   // every lane has read rm[i] before lane 0 writes it
                 float l = 0.0f;
@@ -820,38 +884,63 @@ void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n
 
 __device__ __forceinline__ void mma16832_u8s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                               unsigned b1) {
+#ifdef USE_MACA
+    // MACA scalar fallback: unsigned A x signed B byte dot into each int accumulator.
+        const unsigned aw[4] = {a0, a1, a2, a3}, bw[2] = {b0, b1};
+    #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int acc = c[i];
+    #pragma unroll
+            for (int k = 0; k < 4; ++k)
+                acc += static_cast<unsigned char>((aw[i] >> (8*k)) & 0xff) * static_cast<signed char>((bw[i >> 1] >> (8*k)) & 0xff);
+            c[i] = acc;
+        }
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
+#ifdef USE_MACA
+    if (ok) *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(src);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
+#endif
 }
 __device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
+#ifdef USE_MACA
+    if (ok) *reinterpret_cast<float2*>(dst) = *reinterpret_cast<const float2*>(src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 8 : 0));
+#endif
 }
 __device__ __forceinline__ float h2f(uint16_t u) { return __half2float(__ushort_as_half(u)); }
 __device__ __forceinline__ float ex2(float x) {   // 2^x, -inf -> 0
     float y;
+#ifdef USE_MACA
+        y = exp2f(x);
+#else
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+#endif
     return y;
 }
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, basalt_shfl_xor(v, o, 32));
     return v;
 }
 __device__ __forceinline__ float quad_max(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-    return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = fmaxf(v, basalt_shfl_xor(v, 1, 32));
+    return fmaxf(v, basalt_shfl_xor(v, 2, 32));
 }
 __device__ __forceinline__ float quad_sum(float v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    return v + __shfl_xor_sync(0xffffffffu, v, 2);
+    v += basalt_shfl_xor(v, 1, 32);
+    return v + basalt_shfl_xor(v, 2, 32);
 }
 
 // ---------------------------------------------------------------- prompt, fp16 cache
@@ -912,7 +1001,11 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
             cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
             cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
         }
+#ifdef USE_MACA
+                __syncthreads();
+#else
         asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+#endif
         __syncthreads();
 
         // S = Q K^T for the warp's 16 rows and the tile's 32 cells (four 8-cell tiles)
@@ -1292,7 +1385,11 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
             if (tid < I8BC) cp8(ks_s + key * G4, kv_head((const uint16_t*) c8.ks, c8.cs, cell, n_kv, kvh, G4), ok);
             else cp8(vs_s + key * G4, kv_head((const uint16_t*) c8.vs, c8.cs, cell, n_kv, kvh, G4), ok);
         }
+#ifdef USE_MACA
+                __syncthreads();
+#else
         asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     };
 
     const int a_mat = lane >> 3, a_rin = lane & 7;
@@ -1316,7 +1413,11 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
     if (kb_begin < kb_end) issue_tile(kb_begin);
 #pragma unroll 1
     for (int kb = kb_begin; kb < kb_end; ++kb) {
+#ifdef USE_MACA
+                __syncthreads();
+#else
         asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
         __syncthreads();   // tile kb is in, and every warp is done with the other stage
         if (kb + 1 < kb_end) issue_tile(kb + 1);
         const int k0 = kb * I8BC;
@@ -1586,7 +1687,7 @@ __global__ void kv8_rotate_rows_kernel(IO* __restrict__ x, int64_t rows) {
     for (int h = 1; h < 32; h <<= 1)
 #pragma unroll
         for (int j = 0; j < EW; ++j) {
-            const float v = reg[j], o = __shfl_xor_sync(0xffffffffu, v, h);
+            const float v = reg[j], o = basalt_shfl_xor(v, h, 32);
             reg[j] = (lane & h) == 0 ? v + o : o - v;
         }
 #pragma unroll
@@ -1667,8 +1768,8 @@ __global__ void __launch_bounds__(256) kv4_to_int8_kernel(KvInt8 f4, KvInt8 o, i
             x[j] = kv4_e2m1_value14((w >> (4 * (j & 7))) & 15u) * s;
             a = fmaxf(a, fabsf(x[j]));
         }
-        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
-        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+        a = fmaxf(a, basalt_shfl_xor(a, 1, 32));
+        a = fmaxf(a, basalt_shfl_xor(a, 2, 32));
         const __half h = __float2half_rn(a / 127.0f);
         const float sc = __half2float(h);
         uint32_t q[4];

@@ -35,6 +35,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <atomic>
 #include <cstdint>
@@ -133,7 +134,7 @@ static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(I
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
-        x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
+        x += basalt_shfl_xor(x, offset, WARP);
     }
     return x;
 }
@@ -141,7 +142,7 @@ __device__ __forceinline__ float warp_sum(float x) {
 __device__ __forceinline__ float warp_max(float x) {
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
-        x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, WARP));
+        x = fmaxf(x, basalt_shfl_xor(x, offset, WARP));
     }
     return x;
 }
@@ -1599,20 +1600,44 @@ static_assert(MAX_NCOLS * MvCfg<2>::R * 9 * 4 <= MvCfg<2>::SMEM && MAX_NCOLS * M
               "the partial sums reuse the ring");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#ifdef USE_MACA
+template<int N> __device__ __forceinline__ void mv_cp(void* dst, const void* src) {
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store; no async pipeline (compile-through only).
+    basalt_cp4(dst, src);
+}
+#else
 template<int N> __device__ __forceinline__ void mv_cp(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src), "n"(N) : "memory");
 }
+#endif
+#ifdef USE_MACA
+__device__ __forceinline__ void mv_commit() { basalt_cp_commit(); }
+#else
 __device__ __forceinline__ void mv_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+#endif
+#ifdef USE_MACA
+template<int N> __device__ __forceinline__ void mv_wait() {
+    basalt_cp_wait();
+}
+#else
 template<int N> __device__ __forceinline__ void mv_wait() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
 }
+#endif
 // d = A (16 x 32 s8, row) * B (32 x 8 s8, col), C = 0: the exact int32 dots
+#ifdef USE_MACA
+__device__ __forceinline__ void mv_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    // TODO(MACA-ACCURACY): scalar s8 mma fallback; replace with mcBLAS/MATLASS before GPU deployment.
+    basalt_mma_s8(d, a, b0, b1);
+}
+#else
 __device__ __forceinline__ void mv_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
 }
+#endif
 // iq4_table_lookup's CUDA lookup with the codebook words in registers: the same int8 values
 __device__ __forceinline__ int2 mv_iq4_lookup(uint32_t q4, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
     const uint32_t sel = 0x32103210 | ((q4 & 0x88888888) >> 1);
@@ -1857,20 +1882,45 @@ void launch_iq4_xs_mma(const void* weights, const void* x_q8_1, float* y, int n_
 // BITWISE a one-column call's (mmvq_multi_parity checks it).  A block owns 16 rows; the first chain's weights are read
 // before pdl_wait.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#ifdef USE_MACA
+__device__ __forceinline__ void qm_mma(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
+                                       uint32_t b1) {
+    // TODO(MACA-ACCURACY): scalar s8 mma fallback; replace with mcBLAS/MATLASS before GPU deployment.
+    const unsigned aw[4] = {a0, a1, a2, a3};
+    basalt_mma_s8(d, aw, b0, b1);
+}
+#else
 __device__ __forceinline__ void qm_mma(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
 }
+#endif
+#ifdef USE_MACA
+__device__ __forceinline__ void qm_copy16(void* dst, const void* src) {
+    basalt_cp16(dst, src);
+}
+#else
 __device__ __forceinline__ void qm_copy16(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src)
                  : "memory");
 }
+#endif
+#ifdef USE_MACA
+__device__ __forceinline__ void qm_commit() { basalt_cp_commit(); }
+#else
 __device__ __forceinline__ void qm_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+#endif
+#ifdef USE_MACA
+template<int N> __device__ __forceinline__ void qm_wait() {
+    basalt_cp_wait();
+}
+#else
 template<int N> __device__ __forceinline__ void qm_wait() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
 }
+#endif
 #endif
 struct QmA { int a0, a1, a2, a3; float da, db; };   // rows g and g + 8: ints t and 4 + t of a block, and the scales
 
@@ -2527,25 +2577,57 @@ struct Q8Planes {
 // 64 rows x 64 columns on int8 tensor cores (one mma.m16n8k32 a block per 16 x 8 tile), K staged through shared memory
 // 4 blocks (one of each chain) a step. K a multiple of 256.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#ifdef USE_MACA
+__device__ __forceinline__ void qc_mma(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    // TODO(MACA-ACCURACY): scalar s8 mma fallback; replace with mcBLAS/MATLASS before GPU deployment.
+    const unsigned aw[4] = {a0, a1, a2, a3};
+    basalt_mma_s8(d, aw, b0, b1);
+}
+#else
 __device__ __forceinline__ void qc_mma(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
 }
+#endif
+#ifdef USE_MACA
+__device__ __forceinline__ void qc_copy16(void* dst, const void* src) {
+    basalt_cp16(dst, src);
+}
+#else
 __device__ __forceinline__ void qc_copy16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
 }
+#endif
+#ifdef USE_MACA
+__device__ __forceinline__ void qc_copy8(void* dst, const void* src) {
+    basalt_cp8(dst, src);
+}
+#else
 __device__ __forceinline__ void qc_copy8(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
 }
+#endif
 // four 8 x 16-byte matrices of shared memory, lane L naming row L % 8 of matrix L / 8: an m16n8k32 int8 A fragment
+#ifdef USE_MACA
+__device__ __forceinline__ void qc_ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
+    // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS before GPU deployment.
+    basalt_ldmatrix4(r0, r1, r2, r3, p);
+}
+#else
 __device__ __forceinline__ void qc_ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"((unsigned) __cvta_generic_to_shared(p)));
 }
+#endif
+#ifdef USE_MACA
+__device__ __forceinline__ void qc_commit() { basalt_cp_commit(); }
+template<int N> __device__ __forceinline__ void qc_wait() { basalt_cp_wait(); }
+#else
 __device__ __forceinline__ void qc_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template<int N> __device__ __forceinline__ void qc_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
+#endif
 #endif
 __device__ __forceinline__ float qc_out(float v, float softcap) { return softcap > 0.0f ? softcap * tanhf(v * (1.0f / softcap)) : v; }
 
@@ -2750,12 +2832,19 @@ struct I8Mats {
     int n_out[3];
     int end[3];   // a matrix's last block + 1, cumulative
 };
+#ifdef USE_MACA
+__device__ __forceinline__ uint4 i8_stream16(const void* p) {
+    // TODO(MACA-ACCURACY): non-caching load hint not available on MACA; plain __ldg is equivalent for values.
+    return *reinterpret_cast<const uint4*>(p);
+}
+#else
 __device__ __forceinline__ uint4 i8_stream16(const void* p) {
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
+#endif
 // SW: the input is silu(gate) * up, quantized by each block into its shared memory after the grid dependency wait
 // with native_swiglu_quantize_q8_1_kernel's arithmetic (a warp a block), so its q8_1 has that kernel's bits
 template<int NC, bool SW = false>

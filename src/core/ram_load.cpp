@@ -28,6 +28,13 @@ struct PrimaryCtxFns {
 
 template <class F> bool driver_entry(const char* name, F& f) {
     void* p = nullptr;
+#ifdef USE_MACA
+    const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault);
+    if (e != cudaSuccess || p == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+#else
     cudaDriverEntryPointQueryResult q{};
 #if CUDART_VERSION >= 12050
     const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q);
@@ -38,6 +45,7 @@ template <class F> bool driver_entry(const char* name, F& f) {
         (void) cudaGetLastError();
         return false;
     }
+#endif
     f = reinterpret_cast<F>(p);
     return true;
 }
@@ -96,7 +104,14 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only)
             valid[i] = true;
             // Create mapping consumers only on active or selected devices before registering portable pages,
             // without changing the caller's current device.
+#ifdef USE_MACA
+            int prev_dev = -1;
+            (void) cudaGetDevice(&prev_dev);
+            const cudaError_t initialized = cudaSetDevice(d);
+            if (prev_dev >= 0 && prev_dev != d) (void) cudaSetDevice(prev_dev);
+#else
             const cudaError_t initialized = cudaInitDevice(d, 0, 0);
+#endif
             if (initialized != cudaSuccess) {
                 why = "CUDA" + std::to_string(d) + " context initialization refused: " + cudaGetErrorString(initialized);
                 (void) cudaGetLastError();

@@ -28,6 +28,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <cstdint>
 #include <type_traits>
@@ -61,23 +62,49 @@ __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) 
 
 __device__ __forceinline__ uint64_t evict_first_policy() {
     uint64_t p;
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): L2 evict-first policy unavailable on MACA; return 0 (ignored by basalt_cp8).
+        p = 0;
+#else
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+#endif
     return p;
 }
 // (the 8-byte copy takes no L2 cache hint: the hinted form traps on sm_120)
 __device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t pol) {
     (void) pol;
+#ifdef USE_MACA
+        basalt_cp8(dst, src);  // TODO(MACA-ACCURACY): cp.async -> direct shared store
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+#endif
 }
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+#ifdef USE_MACA
+        basalt_cp16(dst, src);  // TODO(MACA-ACCURACY): cp.async -> direct shared store
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+#endif
 }
+#ifdef USE_MACA
+__device__ __forceinline__ void cp_commit() { basalt_cp_commit(); }
+#else
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+#endif
+#ifdef USE_MACA
+template<int N>
+__device__ __forceinline__ void cp_wait() { basalt_cp_wait(); }
+#else
 template<int N>
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+#endif
 
 template<bool BF>
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): scalar bf16/f16 MMA fallback; replace with MATLASS/mcBLAS.
+        basalt_mma_f16(d, a, b0, b1);
+#else
     if constexpr (BF)
         asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
@@ -86,6 +113,7 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
         asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 // e2m1x8_f16x2 and e4m3x4_f16x2 live in kernels/cuda/fp4_cvt.cuh (namespace basalt::kernels, visible from xt)
@@ -459,7 +487,11 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
         const int sg = lane < n ? f.seg(P.tok[e0 + lane]) : -1;
         const int before = __shfl_up_sync(0xffffffffu, sg, 1);
         const bool head = lane < n && (lane == 0 || before != sg);
+#ifdef USE_MACA
+                const unsigned heads = basalt_ballot32(head);
+#else
         const unsigned heads = __ballot_sync(0xffffffffu, head);
+#endif
         if (lane == 0) s_nfin = 0;
         __syncwarp();
         if (head) {

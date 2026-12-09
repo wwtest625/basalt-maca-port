@@ -10,6 +10,8 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
+#include "basalt/kernels/dp4a.hpp"
 
 #include <atomic>
 #include <cstdlib>
@@ -94,7 +96,7 @@ template<int K2, int N> __host__ __device__ constexpr int tile_stride() { return
 // The codebook value of a state: fp16(fma(1024 + S, k_inv, k_bias)), S the byte sum of state * 0x83DCD12D; 0x6400
 // is 1024 as fp16 and its mantissa step there is 1.
 __device__ __forceinline__ float mul1(uint32_t state) {
-    const uint32_t s = __dp4a(state * cpu::kExl3Mul1, 0x01010101u, 0x6400u);
+    const uint32_t s = DP4A(state * cpu::kExl3Mul1, 0x01010101u, 0x6400u);
     return __half2float(__hfma(__ushort_as_half((unsigned short) s), __ushort_as_half((unsigned short) 0x1eee),
                                __ushort_as_half((unsigned short) 0xc931)));
 }
@@ -423,11 +425,18 @@ struct RowsArgs {
 };
 
 // d += A B on the tensor cores: A 16 x 16 fp16 (four registers of the A fragment), B 16 x 8 fp16, d 16 x 8 fp32.
+#ifdef USE_MACA
+__device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    // TODO(MACA-ACCURACY): scalar f16 MMA fallback; replace with MATLASS/mcBLAS before GPU deployment.
+    basalt_mma_f16(d, a, b0, b1);
+}
+#else
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#endif
 
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
 // l / 4 + 8 (steps 4..7) against inputs 2 (l % 4) + {0, 1, 8, 9}, the fragment's rows g, g + 8 and columns 2 t,
@@ -445,7 +454,7 @@ __device__ __forceinline__ void tile_frag(const uint32_t (&st)[8], uint32_t (&a)
     } else {
         uint32_t s[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) s[j] = __dp4a(st[j] * cpu::kExl3Mul1, 0x01010101u, 0x6400u);
+        for (int j = 0; j < 8; ++j) s[j] = DP4A(st[j] * cpu::kExl3Mul1, 0x01010101u, 0x6400u);
         const __half2 k_inv = __halves2half2(__ushort_as_half((unsigned short) 0x1eee), __ushort_as_half((unsigned short) 0x1eee));
         const __half2 k_bias = __halves2half2(__ushort_as_half((unsigned short) 0xc931), __ushort_as_half((unsigned short) 0xc931));
         constexpr int kStep[4] = {0, 4, 2, 6};   // the first of the two steps in A register r
@@ -590,8 +599,11 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
         const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g0] : a.mat_off;
         const char* t0 = (const char*) (a.grp_ptr[g0] + moff + m * a.mat_stride) +
                          band_words<K2, N>(band, kt_n) * sizeof(uint32_t);
-        for (int o = 128 * threadIdx.x; o < kt_n * tile_stride<K2, N>() * 4; o += 128 * blockDim.x)
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+#ifdef USE_MACA
+                // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
+#else
+        // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
+#endif
     }
     pdl_wait();
     for (int bi = by; bi < ng; bi += gridDim.y) {
@@ -792,8 +804,7 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
         const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g0] : (size_t) 0;
         const char* t0 = (const char*) (a.grp_ptr[g0] + moff + (size_t) m * bk0.up_off) +
                          ((size_t) (band >> 1) * (size_t) kt_n * (size_t) bk0.n) * sizeof(uint32_t);
-        for (int o = 128 * threadIdx.x; o < kt_n * bk0.n * 4; o += 128 * blockDim.x)
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+        // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
     }
     pdl_wait();
     for (int gi = (int) blockIdx.y; gi < a.total_groups; gi += (int) gridDim.y) {

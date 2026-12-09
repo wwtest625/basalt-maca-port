@@ -6,6 +6,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <atomic>
 #include <cstddef>
@@ -56,7 +57,14 @@ __device__ __forceinline__ int wide_load_int_b2(const void* ptr, int i32) {
     return int(v);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(USE_MACA)
+// TODO(MACA-ACCURACY): scalar s8 dot fallback for mma.sync m16n8k32; replace with mcBLAS/MATLASS before GPU deployment.
+__device__ __forceinline__ void wide_mma_s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                            uint32_t b0, uint32_t b1) {
+    const unsigned aw[4] = {a0, a1, a2, a3};
+    basalt_mma_s8(d, aw, b0, b1);
+}
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void wide_mma_s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                             uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"

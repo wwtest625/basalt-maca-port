@@ -23,6 +23,7 @@
 #include "basalt/kernels/mhc.hpp"
 
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <cstdint>
 #include <stdexcept>
@@ -35,7 +36,7 @@ constexpr int kSlots = kHcCoef + 1;    // per partial: 24 dot products and the s
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += basalt_shfl_xor(v, m, 32);
     return v;
 }
 
@@ -272,7 +273,28 @@ hc_partial_decode_3mix_kernel(const float* __restrict__ x, const float* __restri
 }
 
 __device__ __forceinline__ void hc_cp16(void* dst, const void* src) {
+#ifdef USE_MACA
+    // MACA/cu-bridge has no cp.async: a direct 16-byte shared store, with __syncthreads() at the
+    // stage boundaries below, preserves the tiling and accumulation order.
+    *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(src);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+#endif
+}
+__device__ __forceinline__ void hc_cp_commit() {
+#ifdef USE_MACA
+    __syncthreads();
+#else
+    hc_cp_commit();
+#endif
+}
+__device__ __forceinline__ void hc_cp_wait(int n) {
+#ifdef USE_MACA
+    __syncthreads();
+#else
+    if (n == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
+    else asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
 }
 
 // Prompt-chunk mHC partials: 3-stage cp.async 2D-tiled FP32 GEMM (BT x 24) + fused sum-of-squares per split.
@@ -313,7 +335,7 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
     const int preload = min(ST - 1, n_stages);
     for (int stg = 0; stg < preload; ++stg) {
         issue_stage(stg, stg);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        hc_cp_commit();
     }
 
     float acc[RT][RN] = {};
@@ -321,14 +343,13 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
     for (int stg = 0; stg < n_stages; ++stg) {
         const int cur = stg % ST;
         const int rem_after = min(ST - 2, (n_stages - 1) - stg);
-        if (rem_after == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
-        else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        hc_cp_wait(rem_after == 1 ? 1 : 0);
         __syncthreads();
 
         if (stg + (ST - 1) < n_stages) {
             const int nxt = (stg + ST - 1) % ST;
             issue_stage(nxt, stg + ST - 1);
-            asm volatile("cp.async.commit_group;" ::: "memory");
+            hc_cp_commit();
         }
 
 #pragma unroll
@@ -361,9 +382,9 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
 
 #pragma unroll
     for (int i = 0; i < RT; ++i) {
-        ss[i] += __shfl_xor_sync(0xffffffffu, ss[i], 1);
-        ss[i] += __shfl_xor_sync(0xffffffffu, ss[i], 2);
-        ss[i] += __shfl_xor_sync(0xffffffffu, ss[i], 4);
+        ss[i] += basalt_shfl_xor(ss[i], 1, 32);
+        ss[i] += basalt_shfl_xor(ss[i], 2, 32);
+        ss[i] += basalt_shfl_xor(ss[i], 4, 32);
     }
 
 #pragma unroll
@@ -401,20 +422,20 @@ __device__ void hc_coef_token(const float* __restrict__ ws, const float* __restr
     // comb element e = src*4 + dst
     const int e = lane & 15;
     float v = mix_s[8 + e] * sc2 + base[8 + e];
-    float mx = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+    float mx = fmaxf(v, basalt_shfl_xor(v, 1, 32));
+    mx = fmaxf(mx, basalt_shfl_xor(mx, 2, 32));
     v = expf(v - mx);
-    float sm = v + __shfl_xor_sync(0xffffffffu, v, 1);
-    sm += __shfl_xor_sync(0xffffffffu, sm, 2);
+    float sm = v + basalt_shfl_xor(v, 1, 32);
+    sm += basalt_shfl_xor(sm, 2, 32);
     v = v / sm + hc_eps;
     for (int it = 0; it < iters; ++it) {
         if (it > 0) {
-            float r = v + __shfl_xor_sync(0xffffffffu, v, 1);
-            r += __shfl_xor_sync(0xffffffffu, r, 2);
+            float r = v + basalt_shfl_xor(v, 1, 32);
+            r += basalt_shfl_xor(r, 2, 32);
             v = v / (r + hc_eps);
         }
-        float c = v + __shfl_xor_sync(0xffffffffu, v, 4);
-        c += __shfl_xor_sync(0xffffffffu, c, 8);
+        float c = v + basalt_shfl_xor(v, 4, 32);
+        c += basalt_shfl_xor(c, 8, 32);
         v = v / (c + hc_eps);
     }
     if (lane < 16) coef[8 + e] = v;

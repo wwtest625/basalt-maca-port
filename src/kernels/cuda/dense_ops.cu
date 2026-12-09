@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <type_traits>
 
@@ -35,7 +36,7 @@ unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += basalt_shfl_xor(v, o, 32);
     return v;
 }
 
@@ -143,7 +144,14 @@ __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limi
 constexpr int RD_T = 16, RD_N = 48;
 __device__ __forceinline__ unsigned tf32_of(float f) {
     unsigned r;
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): TF32 RNE conversion in software; verify against cvt.rna.tf32.f32.
+    unsigned u = __float_as_uint(f);
+    const unsigned rounding = 0x1000u + ((u >> 13) & 1u);
+    r = (u + rounding) & 0xffffe000u;
+    #else
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(f));
+    #endif
     return r;
 }
 __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
@@ -165,12 +173,32 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
 #pragma unroll
         for (int j = 0; j < RD_N / 8; ++j) {
             const unsigned wv = *reinterpret_cast<const unsigned*>(wr[j] + k);
+            #ifdef USE_MACA
+            // TODO(MACA-ACCURACY): scalar TF32 MMA fallback; replace with MATLASS/mcBLAS.
+            { const unsigned aw[4] = {l0, l1, l2, l3}; const unsigned bw[2] = {wv << 16, wv & 0xFFFF0000u};
+              acc[j][0] += basalt_dot_f16_word(aw[0], bw[0]);
+              acc[j][1] += basalt_dot_f16_word(aw[1], bw[0]);
+              acc[j][2] += basalt_dot_f16_word(aw[2], bw[1]);
+              acc[j][3] += basalt_dot_f16_word(aw[3], bw[1]);
+            }
+            #else
             asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                          : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
                          : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
+            #endif
+            #ifdef USE_MACA
+            // TODO(MACA-ACCURACY): scalar TF32 MMA fallback; replace with MATLASS/mcBLAS.
+            { const unsigned aw[4] = {a0, a1, a2, a3}; const unsigned bw[2] = {wv << 16, wv & 0xFFFF0000u};
+              acc[j][0] += basalt_dot_f16_word(aw[0], bw[0]);
+              acc[j][1] += basalt_dot_f16_word(aw[1], bw[0]);
+              acc[j][2] += basalt_dot_f16_word(aw[2], bw[1]);
+              acc[j][3] += basalt_dot_f16_word(aw[3], bw[1]);
+            }
+            #else
             asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                          : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
                          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
+            #endif
         }
     }
 #pragma unroll
@@ -188,7 +216,12 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
 // Each output runs the kernel above's chain (the same tf32 terms and mma steps in k order), so the results are the same bits.
 constexpr int RT_W = 4, RT_KC = 128, RT_XS = RT_KC + 8, RT_WS = RT_KC + 8;
 __device__ __forceinline__ void rt_cp16(void* dst, const void* src) {
+    #ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct shared store.
+    basalt_cp16(dst, src);
+    #else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+    #endif
 }
 __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                                                         float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
@@ -209,16 +242,28 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
             const int r = q / (RT_KC / 8), k8 = (q % (RT_KC / 8)) * 8;
             rt_cp16(&ws[buf][r][k8], w + min(nb + r, N - 1) * K + k0 + k8);
         }
+        #ifdef USE_MACA
+        basalt_cp_commit();
+        #else
         asm volatile("cp.async.commit_group;\n" ::);
+        #endif
     };
     float acc[4] = {};
     load(0, 0);
     for (int kc = 0; kc < nkc; ++kc) {
         if (kc + 1 < nkc) {
             load((kc + 1) & 1, kc + 1);
+            #ifdef USE_MACA
+            basalt_cp_wait();
+            #else
             asm volatile("cp.async.wait_group 1;\n" ::);
+            #endif
         } else {
+            #ifdef USE_MACA
+            basalt_cp_wait();
+            #else
             asm volatile("cp.async.wait_group 0;\n" ::);
+            #endif
         }
         __syncthreads();
         const int buf = kc & 1;
@@ -233,12 +278,32 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
                 const unsigned a0 = tf32_of(fa.x), a1 = tf32_of(fb.x), a2 = tf32_of(fa.y), a3 = tf32_of(fb.y);
                 const unsigned l0 = tf32_of(fa.x - __uint_as_float(a0)), l1 = tf32_of(fb.x - __uint_as_float(a1));
                 const unsigned l2 = tf32_of(fa.y - __uint_as_float(a2)), l3 = tf32_of(fb.y - __uint_as_float(a3));
+                #ifdef USE_MACA
+                // TODO(MACA-ACCURACY): scalar TF32 MMA fallback; replace with MATLASS/mcBLAS.
+                { const unsigned aw[4] = {l0, l1, l2, l3}; const unsigned bw[2] = {wv << 16, wv & 0xFFFF0000u};
+                  acc[0] += basalt_dot_f16_word(aw[0], bw[0]);
+                  acc[1] += basalt_dot_f16_word(aw[1], bw[0]);
+                  acc[2] += basalt_dot_f16_word(aw[2], bw[1]);
+                  acc[3] += basalt_dot_f16_word(aw[3], bw[1]);
+                }
+                #else
                 asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                              : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
                              : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
+                #endif
+                #ifdef USE_MACA
+                // TODO(MACA-ACCURACY): scalar TF32 MMA fallback; replace with MATLASS/mcBLAS.
+                { const unsigned aw[4] = {a0, a1, a2, a3}; const unsigned bw[2] = {wv << 16, wv & 0xFFFF0000u};
+                  acc[0] += basalt_dot_f16_word(aw[0], bw[0]);
+                  acc[1] += basalt_dot_f16_word(aw[1], bw[0]);
+                  acc[2] += basalt_dot_f16_word(aw[2], bw[1]);
+                  acc[3] += basalt_dot_f16_word(aw[3], bw[1]);
+                }
+                #else
                 asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                              : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
                              : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
+                #endif
             }
         }
         __syncthreads();
@@ -288,22 +353,34 @@ f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict
     const int preload = min(ST - 1, n_stages);
     for (int stg = 0; stg < preload; ++stg) {
         issue_stage(stg, stg);
+        #ifdef USE_MACA
+        basalt_cp_commit();
+        #else
         asm volatile("cp.async.commit_group;" ::: "memory");
+        #endif
     }
 
     float acc[RT][RN] = {};
     for (int stg = 0; stg < n_stages; ++stg) {
         const int cur = stg % ST;
         const int rem_after = min(ST - 2, (n_stages - 1) - stg);
+#ifdef USE_MACA
+        basalt_cp_wait();  // TODO(MACA-ACCURACY): cp.async wait -> block barrier
+#else
         if (rem_after == 2) asm volatile("cp.async.wait_group 2;" ::: "memory");
         else if (rem_after == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
         else asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
         __syncthreads();
 
         if (stg + (ST - 1) < n_stages) {
             const int nxt = (stg + ST - 1) % ST;
             issue_stage(nxt, stg + ST - 1);
+            #ifdef USE_MACA
+            basalt_cp_commit();
+            #else
             asm volatile("cp.async.commit_group;" ::: "memory");
+            #endif
         }
 
 #pragma unroll
@@ -399,7 +476,11 @@ constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_S = 8, GP_TT = 64;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
 template <class In, int GP_HV>
+#ifdef USE_MACA
+__global__ void __launch_bounds__(128)
+#else
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
+#endif
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
@@ -455,9 +536,19 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
 #pragma unroll
                     for (int j = 0; j < GP_NF; ++j) {
                         const unsigned b0 = step ? wv[j].z : wv[j].x, b1 = step ? wv[j].w : wv[j].y;
+                        #ifdef USE_MACA
+                        // TODO(MACA-ACCURACY): scalar bf16/f16 MMA fallback; replace with MATLASS/mcBLAS.
+                        { const unsigned aw[4] = {h0, h1, h2, h3}; const unsigned bw[2] = {b0, b1};
+                          acc[j][0] += basalt_dot_f16_word(aw[0], bw[0]);
+                          acc[j][1] += basalt_dot_f16_word(aw[1], bw[0]);
+                          acc[j][2] += basalt_dot_f16_word(aw[2], bw[1]);
+                          acc[j][3] += basalt_dot_f16_word(aw[3], bw[1]);
+                        }
+                        #else
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                                      : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
                                      : "r"(h0), "r"(h1), "r"(h2), "r"(h3), "r"(b0), "r"(b1));
+                        #endif
                     }
                     continue;
                 }
@@ -472,12 +563,32 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
 #pragma unroll
                 for (int j = 0; j < GP_NF; ++j) {
                     const unsigned b0 = step ? wv[j].z : wv[j].x, b1 = step ? wv[j].w : wv[j].y;
+                    #ifdef USE_MACA
+                    // TODO(MACA-ACCURACY): scalar bf16/f16 MMA fallback; replace with MATLASS/mcBLAS.
+                    { const unsigned aw[4] = {lo0, lo1, lo2, lo3}; const unsigned bw[2] = {b0, b1};
+                      acc[j][0] += basalt_dot_f16_word(aw[0], bw[0]);
+                      acc[j][1] += basalt_dot_f16_word(aw[1], bw[0]);
+                      acc[j][2] += basalt_dot_f16_word(aw[2], bw[1]);
+                      acc[j][3] += basalt_dot_f16_word(aw[3], bw[1]);
+                    }
+                    #else
                     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                                  : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
                                  : "r"(lo0), "r"(lo1), "r"(lo2), "r"(lo3), "r"(b0), "r"(b1));
+                    #endif
+                    #ifdef USE_MACA
+                    // TODO(MACA-ACCURACY): scalar bf16/f16 MMA fallback; replace with MATLASS/mcBLAS.
+                    { const unsigned aw[4] = {hi0, hi1, hi2, hi3}; const unsigned bw[2] = {b0, b1};
+                      acc[j][0] += basalt_dot_f16_word(aw[0], bw[0]);
+                      acc[j][1] += basalt_dot_f16_word(aw[1], bw[0]);
+                      acc[j][2] += basalt_dot_f16_word(aw[2], bw[1]);
+                      acc[j][3] += basalt_dot_f16_word(aw[3], bw[1]);
+                    }
+                    #else
                     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                                  : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
                                  : "r"(hi0), "r"(hi1), "r"(hi2), "r"(hi3), "r"(b0), "r"(b1));
+                    #endif
                 }
             }
         }
@@ -487,11 +598,22 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
         *reinterpret_cast<float2*>(part + (warp * 16 + g) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][0], acc[j][1]);
         *reinterpret_cast<float2*>(part + (warp * 16 + g + 8) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][2], acc[j][3]);
     }
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): CTA cluster sync unavailable on MACA; block barrier only.
+    __syncthreads();
+#else
     cg::cluster_group cluster = cg::this_cluster();
     cluster.sync();
+#endif
     const float* remote[GP_S];
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cross-CTA cluster shared-memory map unavailable on MACA; use local partials (degraded).
+#pragma unroll
+    for (int q = 0; q < GP_S; ++q) remote[q] = part;
+#else
 #pragma unroll
     for (int q = 0; q < GP_S; ++q) remote[q] = cluster.map_shared_rank(part, q);
+#endif
     for (int idx = tid; idx < (GP_TT / GP_S) * GP_HV; idx += 128) {
         const int tl = rank * (GP_TT / GP_S) + idx / GP_HV, h = idx % GP_HV;
         float a = 0.f, b = 0.f;
@@ -503,7 +625,11 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
         gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
         beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
     }
+#ifdef USE_MACA
+    __syncthreads();  // TODO(MACA-ACCURACY): cluster sync -> block barrier
+#else
     cluster.sync();   // no block leaves while another still reads its partial sums
+#endif
 }
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
@@ -623,7 +749,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         // decoded scale; a lane pair packs its two codes into one byte, the even dim in the low nibble
         const uint32_t sk = kv4_group_scale(kv4_amax16(y)), sv = kv4_group_scale(kv4_amax16(vv));
         const uint32_t ck = kv4_group_code(y, kv4_e4m3_value(sk)), cv = kv4_group_code(vv, kv4_e4m3_value(sv));
-        const uint32_t nk = __shfl_down_sync(0xffffffffu, ck, 1), nv = __shfl_down_sync(0xffffffffu, cv, 1);
+        const uint32_t nk = basalt_shfl_down(ck, 1, 32), nv = basalt_shfl_down(cv, 1, 32);
         if ((d & 1) == 0) {
             kv_head(reinterpret_cast<uint8_t*>(q8.k), q8.cs, cell, n_kv, head, HDW / 2)[d / 2] = (uint8_t) (ck | (nk << 4));
             kv_head(reinterpret_cast<uint8_t*>(q8.v), q8.cs, cell, n_kv, head, HDW / 2)[d / 2] = (uint8_t) (cv | (nv << 4));
@@ -639,8 +765,8 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     float ak = fabsf(y), av = fabsf(vv);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, o));
-        av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, o));
+        ak = fmaxf(ak, basalt_shfl_xor(ak, o, 32));
+        av = fmaxf(av, basalt_shfl_xor(av, o, 32));
     }
     if ((d & 31) == 0) {
         ks8[d >> 5] = ak;
@@ -709,7 +835,7 @@ __device__ __forceinline__ float candidate_dot(const float* h, const uint16_t* p
         v = __fmaf_rn(ph, __uint_as_float((uint32_t) sr[i] << 16), v);
     }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += basalt_shfl_xor(v, o, 32);
     return v;
 }
 
@@ -922,7 +1048,7 @@ __global__ void __launch_bounds__(256) attn_gate_token_kernel(const A* __restric
         }
     }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, basalt_shfl_xor(m, o, 32));
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
     __syncthreads();
     float amax = 0.0f;
@@ -1290,7 +1416,7 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
                     v += ph[i] * __uint_as_float((uint32_t) succ[(size_t) cand * rank + i] << 16);
             }
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            for (int o = 16; o > 0; o >>= 1) v += basalt_shfl_xor(v, o, 32);
             if (lane == 0) {
                 const float us = u_scale ? u_scale[p] : 1.0f;
                 const float cs = c_scale ? c_scale[p] : 1.0f;
@@ -1336,8 +1462,8 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
         }
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-            const float other_score = __shfl_xor_sync(0xffffffffu, score, offset);
-            const int other_index = __shfl_xor_sync(0xffffffffu, index, offset);
+            const float other_score = basalt_shfl_xor(score, offset, 32);
+            const int other_index = basalt_shfl_xor(index, offset, 32);
             if (other_index >= 0 && (other_score > score || (other_score == score && (index < 0 || other_index < index)))) {
                 score = other_score;
                 index = other_index;
@@ -1550,7 +1676,7 @@ __global__ void tree_verify_sample_kernel(const float* __restrict__ logits, int 
         const float max_l = s_max_l;
         float z = 0.0f;
         for (int i = tid; i < n_vocab; i += 256) z += expf((row[i] - max_l) * inv_t);
-        for (int o = 16; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+        for (int o = 16; o > 0; o >>= 1) z += basalt_shfl_xor(z, o, 32);
         if (lane == 0) s_red[warp] = z;
         __syncthreads();
         if (tid == 0) {

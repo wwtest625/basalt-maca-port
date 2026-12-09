@@ -3,6 +3,7 @@
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -37,7 +38,7 @@ namespace {
 __device__ __forceinline__ float mmvf_warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+        value += basalt_shfl_xor(value, offset, 32);
     return value;
 }
 
@@ -52,7 +53,7 @@ __device__ __forceinline__ float mmvf_warp_scatter(float (&a)[P]) {
 #pragma unroll
     for (int off = 16; off >= P; off >>= 1)
 #pragma unroll
-        for (int i = 0; i < P; ++i) a[i] += __shfl_xor_sync(0xffffffffu, a[i], off, 32);
+        for (int i = 0; i < P; ++i) a[i] += basalt_shfl_xor(a[i], off, 32);
 #pragma unroll
     for (int half = P / 2; half >= 1; half >>= 1) {
         const bool up = (lane & half) != 0;
@@ -60,7 +61,7 @@ __device__ __forceinline__ float mmvf_warp_scatter(float (&a)[P]) {
         for (int i = 0; i < half; ++i) {
             const float mine = up ? a[i + half] : a[i];
             const float other = up ? a[i] : a[i + half];
-            a[i] = mine + __shfl_xor_sync(0xffffffffu, other, half, 32);
+            a[i] = mine + basalt_shfl_xor(other, half, 32);
         }
     }
     return a[0];
@@ -176,12 +177,12 @@ __device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
         for (int i = 0; i < m / 2; ++i) {
             const float send = upper ? v[i] : v[i + m / 2];
             const float keep = upper ? v[i + m / 2] : v[i];
-            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+            v[i] = keep + basalt_shfl_xor(send, o, 32);
         }
     }
     float x = v[0];
 #pragma unroll
-    for (; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+    for (; o > 0; o >>= 1) x += basalt_shfl_xor(x, o, 32);
     return x;
 }
 
@@ -273,7 +274,12 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
     for (int r = 0; r < R; ++r) {
         first_weight[r] = t < npairs ? wr[r][t] : 0u;
         for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+        #ifdef USE_MACA
+        // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
+        (void) (wr[r] + pair);
+#else
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+#endif
     }
     pdl_wait();
     __shared__ float partials[R][NT][32];

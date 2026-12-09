@@ -18,11 +18,20 @@ inline constexpr int kCudaCCMajor = kCudaCC / 10;
 inline constexpr int kCudaCCMinor = kCudaCC % 10;
 
 /// Whether a card of compute capability major.minor runs this build's main kernels.
+#ifdef USE_MACA
+inline constexpr bool cuda_cc_is_ours(int major, int /*minor*/) { return major >= 1; }
+
+/// "maca", for messages.
+inline std::string cuda_cc_name() { return "maca"; }
+/// "maca", for messages.
+inline std::string cuda_cc_dotted() { return "maca"; }
+#else
 inline constexpr bool cuda_cc_is_ours(int major, int minor) { return major == kCudaCCMajor && minor == kCudaCCMinor; }
 
 /// "sm_120" / "sm_121", for messages.
 inline std::string cuda_cc_name() { return "sm_" + std::to_string(kCudaCC); }
 /// "12.0" / "12.1", for messages.
 inline std::string cuda_cc_dotted() { return std::to_string(kCudaCCMajor) + "." + std::to_string(kCudaCCMinor); }
+#endif
 
 }  // namespace basalt::core

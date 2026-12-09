@@ -19,6 +19,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <cstdio>
 #include <cstdlib>
@@ -40,7 +41,11 @@ struct Q81 {
 
 __device__ __forceinline__ float div_approx_ftz(float a, float b) {
     float r;
+#ifdef USE_MACA
+        r = a / b;  // TODO(MACA-ACCURACY): approximate div -> exact division; verify numerics
+#else
     asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+#endif
     return r;
 }
 
@@ -83,7 +88,12 @@ __device__ __forceinline__ float conv_silu_tree(const float (&hist)[3], const fl
 __device__ __forceinline__ void stamp(const DecRecArgs& a, int i) {
     if (a.stamps == nullptr || threadIdx.x != 0) return;
     unsigned long long t;
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): globaltimer unavailable on MACA; use clock() as substitute.
+        t = (uint64_t) clock();
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     a.stamps[blockIdx.x * 10 + i] = t;
 }
 
@@ -134,8 +144,8 @@ __device__ __forceinline__ void ab_pair(const DecRecArgs& a, const uint4 (&w_sm)
         v = fmaf(__uint_as_float(z.w << 16), xb.z, v); v = fmaf(__uint_as_float(z.w & 0xffff0000u), xb.w, v);
     }
     for (int o = 16; o > 0; o >>= 1) {
-        u += __shfl_xor_sync(0xffffffffu, u, o);
-        v += __shfl_xor_sync(0xffffffffu, v, o);
+        u += basalt_shfl_xor(u, o, 32);
+        v += basalt_shfl_xor(v, o, 32);
     }
     beta = 1.0f / (1.0f + __expf(-v));
     const float g = u + dt;
@@ -173,8 +183,8 @@ __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, in
     float amax = fabsf(yv), sum = yv;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 32));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o, 32);
+        amax = fmaxf(amax, basalt_shfl_xor(amax, o, 32));
+        sum += basalt_shfl_xor(sum, o, 32);
     }
     const float d = q8_1_finite(div_approx_ftz(amax, 127.0f));
     Q81* blk = reinterpret_cast<Q81*>(a.yq) + (size_t) t * (value_dim / 32) + head * (S / 32) + rank;
@@ -185,25 +195,41 @@ __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, in
 // sum of squares over the warp's 32 values, the recurrence's butterfly
 __device__ __forceinline__ float sq32(float v) {
     float q = v * v;
-    for (int o = 16; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+    for (int o = 16; o > 0; o >>= 1) q += basalt_shfl_xor(q, o, 32);
     return q;
 }
 
 // The block's barrier.  SUB: only threads [0, S) of a larger block run the head (named barrier 1).
 template<bool SUB>
 __device__ __forceinline__ void rec_sync() {
+#ifdef USE_MACA
+        if (SUB) __syncthreads();  // TODO(MACA-ACCURACY): named barrier -> block barrier
+#else
     if (SUB) asm volatile("bar.sync 1, %0;" ::"n"(S) : "memory");
+#endif
     else __syncthreads();
 }
 
 // Below sm_90 (a peer-tier build for an older card) the cluster machinery does not exist: only the SPLIT
 // instantiation is compiled there, where `cluster` is always null, so its type degenerates to void*.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#if defined(USE_MACA) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900)
+// TODO(MACA-ACCURACY): MACA has no CTA clusters; cluster decode paths are stubbed.
 #define DM_REC_NO_CLUSTERS 1
 using DmRecClusterPtr = void*;
 #else
 #define DM_REC_NO_CLUSTERS 0
 using DmRecClusterPtr = cg::cluster_group*;
+#endif
+
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): CTA-cluster kernels unavailable on MACA.  These compile-through stubs
+// produce no output; restore the cluster-aware implementations before GPU deployment.
+template<int MAXT, int NJ> __global__ void rec_kernel(const DecRecArgs, int) {}
+template<int NJ> __global__ void rec_tree32_kernel(const DecRecArgs, int) {}
+template<int MAXT, int NJ> __global__ void rec_seg_kernel(const DecRecArgs, const SegRow*, size_t, const SegDst*, size_t, size_t) {}
+template<int NJ> __global__ void gates_kernel(const DecRecArgs, int, float*) {}
+template<int NJ> __global__ void seg_conv_kernel(const DecRecArgs, const SegRow*, size_t, const SegDst*, size_t, size_t, const float*, int) {}
+template<int NJ> __global__ void rec_split_seg_kernel(const DecRecArgs, const SegRow*, size_t, const SegDst*, size_t, size_t, const float*, int) {}
 #endif
 
 // One block of a head's cluster.  `head` = the launch's value head (head_map), `rank` = its column group.  SPLIT: no cluster and no z; the
@@ -236,10 +262,18 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     for (int i = tid; i < 2 * 32 * NJ; i += S) {   // the alpha/beta rows into shared memory
         const int r = i / (32 * NJ), k = i % (32 * NJ);
         const uint4* src = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd) + k;
+#ifdef USE_MACA
+                basalt_cp16(&sm.wab[r][k], src);
+#else
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k])),
                      "l"(src) : "memory");
+#endif
     }
+#ifdef USE_MACA
+        basalt_cp_commit();
+#else
     asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
     [[maybe_unused]] const float gam = a.gamma[col];   // read by the norm, which a build below sm_90 does not compile
     stamp(a, 1);
     if (a.early_trigger) pdl_launch_dependents();   // the out projection may stage its weights (a no-op below sm_90)
@@ -247,7 +281,11 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     // predecessor passed its own wait on the hc read), so they are computed while the projections still run
     {
         const float dt = a.dt[gh], sa = a.ssm_a[gh];
-        asm volatile("cp.async.wait_all;" ::: "memory");
+    #ifdef USE_MACA
+        basalt_cp_wait();
+#else
+    asm volatile("cp.async.wait_all;" ::: "memory");
+#endif
         rec_sync<SUB>();
         if constexpr (SPLIT) {   // a token per warp
             for (int t = rg; t < T; t += RG) {
@@ -257,7 +295,11 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             }
 #if !DM_REC_NO_CLUSTERS
         } else {   // a token per warp of the cluster, written into every rank's shared memory once all four have started
-            asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+    #ifdef USE_MACA
+                __syncthreads();  // TODO(MACA-ACCURACY): cluster barrier -> block barrier
+#else
+        asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+#endif
             asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
             for (int t = rank * RG + rg; t < T; t += 4 * RG) {
                 float al, be;

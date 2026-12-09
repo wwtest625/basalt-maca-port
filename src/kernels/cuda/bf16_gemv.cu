@@ -4,6 +4,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <cstdio>
 #include <cstdlib>
@@ -40,7 +41,7 @@ __global__ void bf16_gemv_warp_kernel(const uint16_t* __restrict__ x, const uint
     float acc = 0.0f;
     for (long long i = lane; i < n_in; i += 32)
         acc += f32_from_bf16(x[i]) * f32_from_bf16(row[i]);
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    for (int off = 16; off > 0; off >>= 1) acc += basalt_shfl_down(acc, off, 32);
     if (lane == 0) y[o] = acc;
 }
 

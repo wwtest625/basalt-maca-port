@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/maca/maca_compat.cuh"
 #include "basalt/kernels/q80p.cuh"
 
 #include <cuda_fp16.h>
@@ -11,7 +12,7 @@ namespace basalt::kernels::q80p {
 
 __device__ __forceinline__ float chain_warp_sum(float x) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffff, x, o, 32);
+    for (int o = 16; o > 0; o >>= 1) x += basalt_shfl_xor(x, o, 32);
     return x;
 }
 

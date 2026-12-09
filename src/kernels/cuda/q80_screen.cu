@@ -11,6 +11,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <cstdint>
 #include <algorithm>
@@ -33,7 +34,7 @@ static_assert(sizeof(Q80B) == 34 && sizeof(Q81B) == 36);
 
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
-    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
+    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += basalt_shfl_xor(x, offset, WARP);
     return x;
 }
 
@@ -294,10 +295,10 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
     #pragma unroll
                     for (int i = 0; i < 2; ++i) {
                         const int src = 16 * mi + 8 * i + r;
-                        const uint32_t v0 = __shfl_sync(0xffffffffu, wa, src), v1 = __shfl_sync(0xffffffffu, wb, src);
+                        const uint32_t v0 = basalt_shfl(wa, src, 32), v1 = basalt_shfl(wb, src, 32);
                         a[mi][i] = (v0 >> (2 * t)) & 0x03030303u;
                         a[mi][2 + i] = (v1 >> (2 * t)) & 0x03030303u;
-                        const uint32_t sw = __shfl_sync(0xffffffffu, s[j], src);
+                        const uint32_t sw = basalt_shfl(s[j], src, 32);
                         sg[mi][i] = __half2float(__ushort_as_half((unsigned short) (h ? (sw >> 16) : (sw & 0xffff))));
                     }
     #pragma unroll
@@ -314,9 +315,25 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
     #pragma unroll
                     for (int mi = 0; mi < 2; ++mi) {
                         int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+#ifdef USE_MACA
+                        // MACA scalar fallback: unsigned byte x signed byte dot into int accumulators.
+                                                const unsigned aw[4] = {a[mi][0], a[mi][1], a[mi][2], a[mi][3]};
+                                                const unsigned bw[2] = {bw0, bw1};
+                                                int macc[4] = {d0, d1, d2, d3};
+                        #pragma unroll
+                                                for (int q = 0; q < 4; ++q) {
+                                                    int v = macc[q];
+                        #pragma unroll
+                                                    for (int k = 0; k < 4; ++k)
+                                                        v += static_cast<unsigned char>((aw[q] >> (8*k)) & 0xff) * static_cast<signed char>((bw[q >> 1] >> (8*k)) & 0xff);
+                                                    macc[q] = v;
+                                                }
+                                                d0 = macc[0]; d1 = macc[1]; d2 = macc[2]; d3 = macc[3];
+#else
                         asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                                      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
                                      : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]), "r"(bw0), "r"(bw1));
+#endif
                         acc[cg][mi * 2][0][0] += sg[mi][0] * (dd.x * (float) d0 - 1.5f * xx.x);
                         acc[cg][mi * 2][0][1] += sg[mi][0] * (dd.y * (float) d1 - 1.5f * xx.y);
                         acc[cg][mi * 2][1][0] += sg[mi][1] * (dd.x * (float) d2 - 1.5f * xx.x);
@@ -347,10 +364,10 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
             int rank = 0;
 #pragma unroll
             for (int j = 0; j < 32; ++j) {
-                const float vj = __shfl_sync(0xffffffffu, v, j);
+                const float vj = basalt_shfl(v, j, 32);
                 rank += (vj > v) || (vj == v && j < lane);
             }
-            const int nf = __popc(__ballot_sync(0xffffffffu, v > ninf));
+            const int nf = __popc(basalt_ballot32(v > ninf));
             if (v > ninf && rank < kTopPer) out[rank] = make_float2(v, __int_as_float(tile * 32 + lane));
             if (lane < kTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
         }
@@ -397,7 +414,7 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
     float m = ninf;
     for (int i = tid; i < nc; i += 512) m = fmaxf(m, __ldcg(&cand[i].x));
 #pragma unroll
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, basalt_shfl_xor(m, o, 32));
     if (lane == 0) f.wmax[warp] = m;
     __syncthreads();
     m = f.wmax[0];
@@ -436,7 +453,7 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
                 int incl = sum;
 #pragma unroll
                 for (int o = 1; o < 32; o <<= 1) {
-                    const int v = __shfl_up_sync(0xffffffffu, incl, o);
+                    const int v = basalt_shfl_up(incl, o, 32);
                     if (lane >= o) incl += v;
                 }
                 const int need = f.need, excl = incl - sum;

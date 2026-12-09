@@ -1,3 +1,4 @@
+#include "basalt/maca/maca_compat.cuh"
 // Exact wide-column (ncols > 8) Q8_0 MMVQ on int8 tensor cores (mma.sync.aligned.m16n8k32.s8).
 //
 // Each CTA computes 16 output rows x (8 * NTILES) columns (NTILES in {1, 2, 4}).

@@ -25,6 +25,7 @@
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
+#include "basalt/maca/maca_compat.cuh"
 
 #include <cmath>
 #include <stdexcept>
@@ -42,7 +43,7 @@ constexpr int kWideTok = 32;        // tokens from which a 2304-wide launch take
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += basalt_shfl_xor(v, m, 32);
     return v;
 }
 
@@ -220,7 +221,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     if (isnan(b)) { b = -INFINITY; s = 0.f; }
     float m = b;
 #pragma unroll
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, basalt_shfl_xor(m, o, 32));
     if (lane == 0) sh.wmax[warp] = m;
     if (e == 0) sh.n = 0;
     __syncthreads();
@@ -398,9 +399,9 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            const float os = __shfl_xor_sync(0xffffffffu, bs, o);
+            const float ov = basalt_shfl_xor(bv, o, 32);
+            const int oi = basalt_shfl_xor(bi, o, 32);
+            const float os = basalt_shfl_xor(bs, o, 32);
             if (ov > bv || (ov == bv && oi < bi)) {
                 bv = ov;
                 bi = oi;
@@ -414,9 +415,9 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
         if ((bi & 31) == lane) used |= 1u << (bi >> 5);
     }
     if (gate == 2) {   // softmax over the chosen logits, the largest first
-        const float x = expf(sel_s - __shfl_sync(0xffffffffu, sel_s, 0));
+        const float x = expf(sel_s - basalt_shfl(sel_s, 0, 32));
         float sum = 0.f;
-        for (int r = 0; r < k; ++r) sum += __shfl_sync(0xffffffffu, x, r);
+        for (int r = 0; r < k; ++r) sum += basalt_shfl(x, r, 32);
         if (lane < k) {
             ids[(size_t) t * k + lane] = sel_id;
             weights[(size_t) t * k + lane] = x / sum * scale;
@@ -424,17 +425,17 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
         return;
     }
     float sum = 0.f;
-    for (int r = 0; r < k; ++r) sum += __shfl_sync(0xffffffffu, sel_s, r);
+    for (int r = 0; r < k; ++r) sum += basalt_shfl(sel_s, r, 32);
     float w = 0.f;
     if (isfinite(sum)) {
         w = sel_s / (sum + 1e-20f) * scale;
     } else {
-        const int n_inf = __popc(__ballot_sync(0xffffffffu, lane < k && isinf(sel_s)));
+        const int n_inf = __popc(basalt_ballot(lane < k && isinf(sel_s), BASALT_FULL_MASK));
         if (n_inf > 0) {
             w = isinf(sel_s) ? (scale / (float) n_inf) : 0.f;
         } else {
             double dsum = 0.0;
-            for (int r = 0; r < k; ++r) dsum += (double) __shfl_sync(0xffffffffu, sel_s, r);
+            for (int r = 0; r < k; ++r) dsum += (double) basalt_shfl(sel_s, r, 32);
             w = (float) ((double) sel_s / (dsum + 1e-20)) * scale;
         }
     }

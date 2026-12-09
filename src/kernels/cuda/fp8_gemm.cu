@@ -13,6 +13,7 @@
 
 #include <cublas_v2.h>
 #include <mutex>
+#include <type_traits>
 
 namespace basalt::kernels {
 namespace {
@@ -49,33 +50,44 @@ void fp8_buf(int dev, std::uint16_t*& buf, size_t& have, size_t need) {
     }
 }
 
-// IEEE E4M3FN: sign(1) exp(4, bias 7) mant(3); exp=15 & mant=7 is NaN -> saturated to 448.
+// IEEE E4M3FN: sign(1) exp(4, bias 7) mant(3); exp field 15 with mant 7 is the only NaN and
+// is never produced (saturated to 0x7e = 448).  Mantissa rounding is round-to-nearest-even.
 __device__ __forceinline__ std::uint8_t e4m3_encode(float v) {
     const std::uint32_t u = __float_as_uint(v);
     const unsigned sign = (u >> 24) & 0x80u;
-    int e = (int) ((u >> 23) & 0xffu) - 127;
+    const unsigned bias_exp = (u >> 23) & 0xffu;
     const std::uint32_t mant = u & 0x7fffffu;
-    if (((u >> 23) & 0xffu) == 0xffu) {   // inf / NaN -> max finite
-        return (std::uint8_t) (sign | 0x7eu);
+    if (bias_exp == 0xffu) return (std::uint8_t) (sign | 0x7eu);   // Inf / NaN -> max finite
+    int e = (int) bias_exp - 127;
+    if (e > 8) return (std::uint8_t) (sign | 0x7eu);               // > 448
+    if (e >= -6) {
+        // 23-bit mantissa -> 3 bits, RNE: bias 0x7ffff + tie-to-even bit.
+        std::uint32_t r = (mant + 0x7ffffu + ((mant >> 20) & 1u)) >> 20;
+        if (r >= 8) { r >>= 1; ++e; }                               // mantissa carry
+        if (e > 8) return (std::uint8_t) (sign | 0x7eu);
+        if (e == 8 && r >= 7) return (std::uint8_t) (sign | 0x7eu); // exp=15,m=7 is NaN -> saturate
+        return (std::uint8_t) (sign | ((unsigned) (e + 7) << 3) | (r & 7u));
     }
-    if (e > 8) return (std::uint8_t) (sign | 0x7eu);        // > 448
-    if (e < -6) {                                            // subnormal or zero
-        if (e < -9) return (std::uint8_t) sign;
-        const std::uint32_t m = (mant | 0x800000u) >> (21 - (e + 9));
-        unsigned r = (m + 1u) >> 1;                          // round to nearest even
-        if (r >= 8) return (std::uint8_t) (sign | 0x0eu);    // carry to min normal
-        return (std::uint8_t) (sign | r);
-    }
-    unsigned r = (mant + 0x1000u + ((mant >> 13) & 1u)) >> 13;  // round mantissa to 3 bits
-    if (r >= 16) { r >>= 1; ++e; }                            // mantissa carry
-    if (e > 8) return (std::uint8_t) (sign | 0x7eu);
-    return (std::uint8_t) (sign | ((unsigned) (e + 7) << 3) | (r & 7u));
+    // subnormal: value / 2^-9 = |v| * 512, rounded to nearest even integer in 0..7.
+    const float scaled = fabsf(v) * 512.0f;
+    unsigned m;
+    if (scaled >= 7.5f) m = 8;                                      // carry to min normal (0x08)
+    else if (scaled >= 6.5f) m = 7;
+    else if (scaled >= 5.5f) m = 6;
+    else if (scaled >= 4.5f) m = 5;
+    else if (scaled >= 3.5f) m = 4;
+    else if (scaled >= 2.5f) m = 3;
+    else if (scaled >= 1.5f) m = 2;
+    else if (scaled >= 0.5f) m = 1;
+    else m = 0;
+    if (m >= 8) return (std::uint8_t) (sign | 0x08u);               // min normal exp=1,m=0
+    return (std::uint8_t) (sign | m);
 }
 
 __device__ __forceinline__ float e4m3_decode(std::uint8_t c) {
     const unsigned sign = c & 0x80u, e = (c >> 3) & 0x0fu, m = c & 7u;
     if (e == 0) {
-        const float v = (float) m * 0.015625f;   // m * 2^-6
+        const float v = (float) m * 0.001953125f;  // m * 2^-9 (E4M3FN subnormal)
         return sign ? -v : v;
     }
     if (e == 15 && m == 7) return 0.0f;           // NaN -> 0 (clamp never produces it)
@@ -92,9 +104,15 @@ __global__ void fp8_quantize_kernel(const T* __restrict__ x, int k, std::uint8_t
                                     float* __restrict__ scales) {
     const int row = blockIdx.x;
     const T* xr = x + (int64_t) row * k;
+    auto as_float = [](T val) -> float {
+        if constexpr (std::is_same_v<T, std::uint16_t>)
+            return bf16_to_f32(val);  // BF16 raw bits, not an integer value
+        else
+            return (float) val;
+    };
     float amax = 0.0f;
     for (int c = threadIdx.x; c < k; c += blockDim.x)
-        amax = fmaxf(amax, fabsf((float) xr[c]));
+        amax = fmaxf(amax, fabsf(as_float(xr[c])));
     // block reduce
     __shared__ float red[256];
     const int t = threadIdx.x;
@@ -109,13 +127,13 @@ __global__ void fp8_quantize_kernel(const T* __restrict__ x, int k, std::uint8_t
     const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
     if (t == 0) scales[row] = scale;
     for (int c = t; c < k; c += blockDim.x)
-        codes[(int64_t) row * k + c] = e4m3_encode((float) xr[c] * inv);
+        codes[(int64_t) row * k + c] = e4m3_encode(as_float(xr[c]) * inv);
 }
 
 __global__ void fp8_decode_kernel(const std::uint8_t* __restrict__ codes, std::uint16_t* __restrict__ out,
                                   int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = __float2bfloat16_rn(e4m3_decode(codes[i]));
+    if (i < n) reinterpret_cast<__nv_bfloat16*>(out)[i] = __float2bfloat16_rn(e4m3_decode(codes[i]));
 }
 
 __global__ void fp8_epilogue_kernel(const float* __restrict__ prod, const float* __restrict__ xs,
@@ -129,7 +147,7 @@ __global__ void fp8_epilogue_kernel(const float* __restrict__ prod, const float*
     const float scale = xs[t] * bf16_to_f32(ws[r]);
     float v = __fmul_rn(prod[i], scale);
     if (mode == 0) {                                   // Store BF16
-        static_cast<std::uint16_t*>(y)[i] = __float2bfloat16_rn(v);
+        reinterpret_cast<__nv_bfloat16*>(y)[i] = __float2bfloat16_rn(v);
     } else if (mode == 1) {                            // Store FP32
         static_cast<float*>(y)[i] = v;
     } else if (mode == 2) {                            // SwiGLU: rows = gate|up, out width = rows/2
@@ -138,7 +156,7 @@ __global__ void fp8_epilogue_kernel(const float* __restrict__ prod, const float*
         const float gate = v;
         const float up = __fmul_rn(prod[(int64_t) t * rows + r + width], xs[t] * bf16_to_f32(ws[r + width]));
         const float silu = gate / (1.0f + expf(-gate));
-        static_cast<std::uint16_t*>(y)[(int64_t) t * width + r] = __float2bfloat16_rn(__fmul_rn(silu, up));
+        reinterpret_cast<__nv_bfloat16*>(y)[(int64_t) t * width + r] = __float2bfloat16_rn(__fmul_rn(silu, up));
     } else {                                           // SharedDown: y = (routed?routed:0) + beta[t]*prod
         const float base = routed ? routed[i] : 0.0f;
         static_cast<float*>(y)[i] = __fadd_rn(base, __fmul_rn(beta[t], v));
@@ -161,12 +179,15 @@ void fp8_product(const Fp8A8Gemm& g, void* out, int mode, const float* beta, con
     if (dev < 0 || dev >= kMaxDev) dev = 0;
     const size_t xn = (size_t) g.tokens * g.k, wn = (size_t) g.rows * g.k;
     const size_t pn = (size_t) g.tokens * g.rows;
-    std::uint16_t *xb, *wb;
+    std::uint16_t *xb = nullptr, *wb = nullptr;
     float* prod;
     {
         std::lock_guard<std::mutex> lock(g_fp8_mu[dev]);
-        fp8_buf(dev, xb, g_fp8_xbytes[dev], xn * sizeof(std::uint16_t));
-        fp8_buf(dev, wb, g_fp8_wbytes[dev], wn * sizeof(std::uint16_t));
+        // Pass the persistent global caches (not uninitialized locals), then publish them.
+        fp8_buf(dev, g_fp8_xbuf[dev], g_fp8_xbytes[dev], xn * sizeof(std::uint16_t));
+        fp8_buf(dev, g_fp8_wbuf[dev], g_fp8_wbytes[dev], wn * sizeof(std::uint16_t));
+        xb = g_fp8_xbuf[dev];
+        wb = g_fp8_wbuf[dev];
         if (g_fp8_prod[dev] == nullptr || g_fp8_pbytes[dev] < pn * sizeof(float)) {
             if (g_fp8_prod[dev]) cudaFree(g_fp8_prod[dev]);
             cudaMalloc(reinterpret_cast<void**>(&g_fp8_prod[dev]), pn * sizeof(float));

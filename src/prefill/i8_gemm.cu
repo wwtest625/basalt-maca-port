@@ -906,7 +906,8 @@ __global__ void i8_rowids_kernel(const int8_t* __restrict__ w, const int32_t* __
     if (scale_outside)
         v = (float) acc;
     else
-        v = __fmul_rn(__fmul_rn((float) acc, sa[t]), sw[r]);
+        // The output row r reads weight row wr (row_ids[r]) and that row's scale sw[wr].
+        v = __fmul_rn(__fmul_rn((float) acc, sa[t]), sw[wr]);
     if (epi == (int) Epilogue::StoreBF16)
         static_cast<__nv_bfloat16*>(dst)[t * ld + r] = __float2bfloat16_rn(v);
     else if (epi == (int) Epilogue::Add) {

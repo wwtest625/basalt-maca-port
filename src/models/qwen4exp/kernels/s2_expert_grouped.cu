@@ -31,6 +31,7 @@
 #include "basalt/log.hpp"
 
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "basalt/maca/maca_compat.cuh"
 
 namespace basalt::kernels {
 // the code once for each (hidden, expert) width: Flash-Next's copy is the code it always had; Qwen4-MoE's and Qwen4-35B-A3B's

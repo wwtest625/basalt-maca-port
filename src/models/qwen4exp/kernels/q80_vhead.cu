@@ -83,12 +83,12 @@ __device__ __forceinline__ float sum_scatter(float (&v)[M], int lane) {
 #pragma unroll
         for (int i = 0; i < h; ++i) {
             const float send = up ? v[i] : v[i + h];
-            v[i] = (up ? v[i + h] : v[i]) + __shfl_xor_sync(0xffffffff, send, mask);
+            v[i] = (up ? v[i + h] : v[i]) + basalt_shfl_xor(send, mask, 32);
         }
     }
     float r = v[0];
 #pragma unroll
-    for (int mask = 16 / M; mask >= 1; mask /= 2) r += __shfl_xor_sync(0xffffffff, r, mask);
+    for (int mask = 16 / M; mask >= 1; mask /= 2) r += basalt_shfl_xor(r, mask, 32);
     return r;
 }
 
@@ -484,7 +484,7 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
         }
         // lane L holds c of column (L / (16 / P)) % P when L < 16, and lane L + 16 its half-width
         const float cs = sum_scatter<2 * P>(v, lane);
-        const float ws = __shfl_xor_sync(0xffffffff, cs, 16);
+        const float ws = basalt_shfl_xor(cs, 16, 32);
         const int col = (lane / (16 / P)) % P;
         // the rounding of both sides is far inside the 1/16 margin (see the header)
         const float m = fmaf(ws, 1.0625f, 1e-6f);
@@ -498,7 +498,7 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
     for (int j = 0; j < NC; ++j) {   // the lanes holding column j share its maximum
         float m = lmax[j];
 #pragma unroll
-        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, basalt_shfl_xor(m, o, 32));
         if (lane == 0) wmax[warp][j] = m;
     }
     __syncthreads();
@@ -526,7 +526,12 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        for (int i = 0; i < VHIST / 32; ++i) {
+            unsigned a = v[i];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) a += basalt_shfl_xor(a, o, 32);
+            tot[i] = a;
+        }
         unsigned run = 0, row_v = 0;
         int rw = -1;
 #pragma unroll
@@ -540,10 +545,10 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
             unsigned suf = row_v;   // this bin's count and those of the bins above it in the row
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+                const unsigned u = basalt_shfl_down(suf, o, 32);
                 if (lane + o < 32) suf += u;
             }
-            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= want);
+            const unsigned m = basalt_ballot32(run + suf >= want);
             bin = rw * 32 + 31 - __clz((int) m);
         }
         if (lane == 0)   // fewer than K maxima, the lowest bin, or a column without finite scales: every row
@@ -715,7 +720,7 @@ __global__ void __launch_bounds__(256) q80p_merge_kernel(float* __restrict__ y, 
     const uint2* pairs = reinterpret_cast<const uint2*>(list + kListHead) + (size_t) j * list_rows;
     const unsigned n0 = lane == 0 ? __ldcv(list + j) : 0u;
     const uint2 e0 = lane < list_rows ? __ldcv(pairs + lane) : make_uint2(0u, 0u);
-    const unsigned n = __shfl_sync(0xffffffffu, n0, 0);
+    const unsigned n = basalt_shfl(n0, 0, 32);
     if ((unsigned) lane < n) y[(size_t) j * n_out + first + (int) e0.x] = __uint_as_float(e0.y);
     for (unsigned i = 32 + lane; i < n; i += 32) {
         const uint2 e = __ldcv(pairs + i);
@@ -828,6 +833,16 @@ void q80p_unpack(void* rows, int n_in, int64_t n, void* stream) {
 }
 
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+#ifdef USE_MACA
+    // The wide pass uses mma.sync m16n8k32 via the scalar basalt_mma_s8 fallback.  Slice any window into
+    // at most (kWideFrom - 1) columns so the exact DP4A q80p_rows_kernel handles every column; x is an
+    // array of Q81Block (one per column) and y is column-major (y[col * n_out + row]), so both slice by c0.
+    for (int c0 = 0; c0 < ncols; c0 += kWideFrom - 1) {
+        const int cnt = std::min(kWideFrom - 1, ncols - c0);
+        dispatch(weights, (const uint8_t*) x_q8_1 + (size_t) c0 * sizeof(Q81Block), y + (size_t) c0 * n_out,
+                 n_in, n_out, cnt, nullptr, nullptr, stream, "q80p_mmvq", n_out);
+    }
+#else
     if (ncols <= kWideFrom - 1) {
         dispatch(weights, x_q8_1, y, n_in, n_out, ncols, nullptr, nullptr, stream, "q80p_mmvq", n_out);
         return;
@@ -841,6 +856,7 @@ void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int 
     if (n_in == 2048) launch_wide<64>(weights, x_q8_1, y, n_out, ncols, s);
     else launch_wide<80>(weights, x_q8_1, y, n_out, ncols, s);
     check("q80p_mmvq");
+#endif
 }
 
 size_t q80p_vhead_scratch_bytes() { return sizeof(VScratch); }

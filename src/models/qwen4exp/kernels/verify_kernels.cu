@@ -4,6 +4,7 @@
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/maca/maca_compat.cuh"
 #include "resident_plan.cuh"
 #include "basalt/kernels/gdn_commit.cuh"
 #include "basalt/kernels/wait_abort.hpp"
@@ -57,7 +58,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(const float* __res
     float y = sum / (1.0f + __expf(-sum));
     if ((int) blockIdx.x < qk_heads) {
         float sq = y * y;
-        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        for (int o = 16; o > 0; o >>= 1) sq += basalt_shfl_xor(sq, o, 32);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
         __syncthreads();
         const float ss = part[0] + part[1] + part[2] + part[3];
@@ -87,7 +88,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_seg_kernel(const SegRow* __rest
     float y = sum / (1.0f + __expf(-sum));
     if ((int) blockIdx.x < qk_heads) {
         float sq = y * y;
-        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        for (int o = 16; o > 0; o >>= 1) sq += basalt_shfl_xor(sq, o, 32);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
         __syncthreads();
         const float ss = part[0] + part[1] + part[2] + part[3];
@@ -133,7 +134,7 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
     for (int t = 0; t < MAX_T; ++t) {
         if (t >= T) break;
         float a = acc[t];
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        for (int o = 16; o > 0; o >>= 1) a += basalt_shfl_xor(a, o, 32);
         if (lane != 0) continue;
         if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
@@ -188,7 +189,7 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_unrolled_kernel(const float* 
     for (int t = 0; t < MAX_T; ++t) {
         if (t >= T) break;
         float a = acc[t];
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        for (int o = 16; o > 0; o >>= 1) a += basalt_shfl_xor(a, o, 32);
         if (lane != 0) continue;
         if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
@@ -480,7 +481,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const int id = __ldcg(pf.ids + i);
             off |= id >= 0 && id < pf.n_expert && __ldcg(pf.ptab + id) == 0ull;
         }
-        off = __any_sync(0xffffffffu, off);
+        off = basalt_ballot32(off) != 0;
         if (threadIdx.x == 0) s_i = off ? 1 : 0;
     }
     __syncthreads();
@@ -597,7 +598,7 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
             oc = (red[0][col] + red[1][col] + red[2][col] + red[3][col]) * rsqrtf((float) S);
             sq_part = oc * oc;
         }
-        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += basalt_shfl_xor(sq_part, o2, 32);
         if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
         __syncthreads();
         if (rg == 0) {
@@ -754,7 +755,7 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
     const float m = l[ids[t]];
     float s = 0.0f;
     for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    for (int o = 16; o > 0; o >>= 1) s += basalt_shfl_xor(s, o, 32);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
     __syncthreads();
     if (threadIdx.x == 0) {

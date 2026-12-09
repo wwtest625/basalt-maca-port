@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
+#include "basalt/maca/maca_compat.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "resident_plan.cuh"
 #include <cuda_runtime.h>
@@ -135,7 +136,7 @@ __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restric
     const int lane = (int) threadIdx.x;
     const int expert = route_row<REG, KT, NORM>(logits, ids, weights, lane);
     const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert ? p.res[expert] : -1;
-    if (__ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
+    if (basalt_ballot32(lane < KT && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
         if (lane == 0) {
             p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
             if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
@@ -180,22 +181,22 @@ __global__ void route_plan_few(const float* __restrict__ logits, int32_t* __rest
     const int n = n_tok * KT;
     const int x = lane < n ? ids[lane] : -1;
     const int32_t slot = lane < n && x >= 0 && x < p.n_expert ? p.res[x] : -1;
-    if (__ballot_sync(0xffffffffu, lane < n && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
+    if (basalt_ballot32(lane < n && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
         if (lane == 0) {
             p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
             if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
         }
         return;
     }
-    unsigned same = __ballot_sync(0xffffffffu, lane < n);   // the lanes of x (resident_plan_block's ballots)
+    unsigned same = basalt_ballot32(lane < n);   // the lanes of x (resident_plan_block's ballots)
 #pragma unroll
     for (int bit = 0; bit < 10; ++bit) {
-        const unsigned set = __ballot_sync(0xffffffffu, (x >> bit) & 1);
+        const unsigned set = basalt_ballot32((x >> bit) & 1);
         same &= (x >> bit) & 1 ? set : ~set;
     }
     const int first = lane < n ? __ffs(same) - 1 : 32;
     const bool is_first = lane < n && first == lane;
-    const unsigned firsts = __ballot_sync(0xffffffffu, is_first);
+    const unsigned firsts = basalt_ballot32(is_first);
     int ent = 0;   // the entries of the experts whose first entry comes earlier
     for (int i = 0; i < 32; ++i) {
         const int fi = __shfl_sync(0xffffffffu, first, i);
@@ -276,7 +277,7 @@ __global__ void route_prior(const float* logits, ResidentTabs held, float boost,
             int hit = 16;
 #pragma unroll
             for (int i = 15; i >= 0; --i) if (u[i] == best) hit = i;
-            const unsigned lanes = __ballot_sync(0xffffffffu, hit < 16);
+            const unsigned lanes = basalt_ballot32(hit < 16);
             if (lane == __ffs(lanes) - 1) {
 #pragma unroll
                 for (int i = 0; i < 16; ++i) if (i == hit) u[i] = -INFINITY;
@@ -311,8 +312,8 @@ __global__ void route_prior(const float* logits, ResidentTabs held, float boost,
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < 10) weights[lane] = selected * inverse_selected_sum;
     if (counts != nullptr) {
-        const unsigned changed = __ballot_sync(0xffffffffu, lane < 10 && selected < tenth);
-        const unsigned outside = __ballot_sync(0xffffffffu, lane < 10 && selected_res == 0);
+        const unsigned changed = basalt_ballot32(lane < 10 && selected < tenth);
+        const unsigned outside = basalt_ballot32(lane < 10 && selected_res == 0);
         if (lane == 0) {
             atomicAdd(&counts[3], 10ull);
             atomicAdd(&counts[4], (unsigned long long) __popc(changed));

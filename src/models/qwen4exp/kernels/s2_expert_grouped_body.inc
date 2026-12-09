@@ -483,7 +483,7 @@ __global__ void hit_select_kernel(const int32_t* __restrict__ ids, const int32_t
         const int e = ids[lane];
         if (e >= 0 && e < n_expert) s = res_row[e];
     }
-    const unsigned hit = __ballot_sync(0xffffffffu, s >= 0);
+    const unsigned hit = basalt_ballot32(s >= 0);
     if (s >= 0) {
         const int at = __popc(hit & ((1u << lane) - 1u));
         slot[at] = s;

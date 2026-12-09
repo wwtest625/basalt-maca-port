@@ -1,6 +1,7 @@
 // src/models/qwen4exp/kernels/kv_q8.cu - see include/basalt/models/qwen4exp/kernels/kv_q8.hpp.
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/maca/maca_compat.cuh"
 
 #include <cuda_runtime.h>
 
@@ -40,7 +41,7 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
     // max |x| over the 64 values: two warps, then combine through shared memory in a fixed order
     float a = fabsf(x);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, basalt_shfl_xor(a, o, 32));
     __shared__ float warp_max[2];
     if ((t & 31) == 0) warp_max[t >> 5] = a;
     __syncthreads();

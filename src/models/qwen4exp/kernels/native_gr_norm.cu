@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "basalt/models/qwen4exp/kernels/native_gr_norm.hpp"
+#include "basalt/maca/maca_compat.cuh"
 
 #include <cuda_runtime.h>
 #include <cmath>
@@ -37,7 +38,7 @@ namespace {
 __device__ __forceinline__ float norm_warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+        value += basalt_shfl_xor(value, offset, 32);
     }
     return value;
 }

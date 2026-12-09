@@ -41,6 +41,7 @@
 //    BIT-EXACT assertion plus a full-precision probe of the intermediate found it.  That is the strongest
 //    argument in this file for keeping both.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/maca/maca_compat.cuh"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
@@ -269,7 +270,7 @@ __global__ void qsa_index_kernel(const float* __restrict__ pooled,
     for (int d = lane; d < idx_dim; d += 32)
         acc = __dadd_rn(acc, __dmul_rn((double) pooled[(size_t) b * idx_dim + d],
                                        (double) q_idx[(size_t) wid * idx_dim + d]));
-    for (int o = 16; o > 0; o >>= 1) acc = __dadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
+    for (int o = 16; o > 0; o >>= 1) acc = __dadd_rn(acc, basalt_shfl_xor(acc, o, 32));
     if (lane == 0) s_dot[wid] = acc;
     __syncthreads();
 
@@ -427,12 +428,12 @@ __global__ void kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint
 // ================= 6. qsa_attend =================
 
 __device__ __forceinline__ float warp_max(float v) {
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, basalt_shfl_xor(v, o, 32));
     return v;
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += basalt_shfl_xor(v, o, 32);
     return v;
 }
 

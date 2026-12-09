@@ -1,11 +1,12 @@
 // native_ple_postops_body.inc - the code of native_ple_postops.cu, included once per hidden size: PLE_NS names the namespace of the
 // copy and PLE_N the hidden size its constants come from.
+#include "basalt/maca/maca_compat.cuh"
 namespace PLE_NS {
 namespace {
 constexpr int N = PLE_N, H = 4, D = N * H, HISTORY = 9;
 static_assert(N % 256 == 0 && N <= 3 * 1024 && N <= 8 * 512, "the row kernels hold a row as up to three 1024-thread slots, the gate as eight 512-thread ones");
 __device__ float warp_sum(float x) {
-    for (int offset = 16; offset; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
+    for (int offset = 16; offset; offset >>= 1) x += basalt_shfl_xor(x, offset, 32);
     return x;
 }
 __global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) {
@@ -61,7 +62,7 @@ __global__ void conv_residual_kernel(const float* history, const float* normaliz
 // weighted_rms_norm (native_gr_norm.cu) with the gamma row repeating every H rows (one token's H groups)
 __device__ float norm_warp_sum(float value) {
 #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+    for (int offset = 16; offset > 0; offset >>= 1) value += basalt_shfl_xor(value, offset, 32);
     return value;
 }
 // One row's RMS norm factor (the arithmetic of the weighted_rms_norm of native_gr_norm.cu, gamma repeating every H rows):

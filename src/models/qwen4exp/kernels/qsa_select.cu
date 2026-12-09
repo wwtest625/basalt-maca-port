@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/maca/maca_compat.cuh"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -493,7 +494,7 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int64_t width
         if (d < 0 && cum + h[i] >= width) { d = lane * 8 + i; ca = cum; }
         cum += h[i];
     }
-    const unsigned hit = __ballot_sync(0xffffffffu, d >= 0);
+    const unsigned hit = basalt_ballot32(d >= 0);
     if (hit) {
         const int src = 31 - __clz(hit);      // the highest lane with a hit holds the largest digit
         d = __shfl_sync(0xffffffffu, d, src);
@@ -677,7 +678,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         const int w = b < nb ? weight(b) : 0;
         const uint32_t k = w ? order_key(sc[b]) : 0u;
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
+        if (basalt_ballot32((my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
         int pe = my_eq;                               // tied cells up to and with this lane
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
@@ -1083,7 +1084,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                 if (lane >= o) incl += y;
             }
             const int excl = incl - sv;
-            const unsigned hit = __ballot_sync(0xffffffffu, lane < CL_N && excl < need && incl >= need);
+            const unsigned hit = basalt_ballot32(lane < CL_N && excl < need && incl >= need);
             // no hit cannot happen (the cells total n_kv > width); the reference would then take digit 0
             const int who = hit ? __ffs(hit) - 1 : CL_N - 1;
             const int owner = CL_N - 1 - who;
@@ -1098,7 +1099,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                     if (lane + o < 32) x += y;
                 }
                 const int ex = x - tj;
-                const unsigned h2 = __ballot_sync(0xffffffffu, ex < needc && x >= needc);
+                const unsigned h2 = basalt_ballot32(ex < needc && x >= needc);
                 const int w2 = h2 ? __ffs(h2) - 1 : 0;
                 const int dig = 32 * owner + w2;
                 const int add = excl_s + __shfl_sync(0xffffffffu, ex, w2);
@@ -1619,7 +1620,7 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
                 if (best < 0 && dd >= 1 && cum + v[j] >= width) { best = dd; best_cum = cum; }
                 cum += v[j];
             }
-            const unsigned m = __ballot_sync(0xffffffffu, best >= 0);
+            const unsigned m = basalt_ballot32(best >= 0);
             const int top = m ? 31 - __clz((int) m) : 0;
             const int dsel = __shfl_sync(0xffffffffu, best, top), csel = __shfl_sync(0xffffffffu, best_cum, top);
             const int all = __shfl_sync(0xffffffffu, suf, 0), h0 = __shfl_sync(0xffffffffu, v[0], 0);

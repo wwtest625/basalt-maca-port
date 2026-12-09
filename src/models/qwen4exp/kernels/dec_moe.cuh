@@ -2,6 +2,7 @@
 // kernel templates, with no kernel of its own in it, so a TU that includes it compiles only the kernels it names.  The kernels
 // are in dec_moe_kernels.cuh and dec_moe_peer.cuh, the launchers in dec_moe_host.cuh.
 #pragma once
+#include "basalt/maca/maca_compat.cuh"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/diag.hpp"
@@ -451,7 +452,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
             const int v = __shfl_up_sync(0xffffffffu, cinc, d);
             if (lane >= d) cinc += v;
         }
-        fb = __ballot_sync(0xffffffffu, is_first);
+        fb = basalt_ballot32(is_first);
         if (lane == 31) s_wtot[warp] = make_int2(__popc(fb), cinc);
     }
     __syncthreads();
@@ -685,7 +686,7 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
             const int v = __shfl_up_sync(0xffffffffu, cinc, d);
             if (lane >= d) cinc += v;
         }
-        fb = __ballot_sync(0xffffffffu, is_first);
+        fb = basalt_ballot32(is_first);
         if (lane == 31) s_wtot[warp] = make_int2(__popc(fb), cinc);
     }
     __syncthreads();
@@ -1351,7 +1352,7 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
             for (int c = 0; c < n; c += 32) {
                 const int i = c + lane;
                 const unsigned long long p = i < n ? sm.gptr[i] : 0ull;
-                const unsigned int bal = __ballot_sync(0xffffffffu, p != 0ull);
+                const unsigned int bal = basalt_ballot32(p != 0ull);
                 if (p != 0ull) list[base + __popc(bal & ((1u << lane) - 1u))] = p;
                 base += __popc(bal);
             }

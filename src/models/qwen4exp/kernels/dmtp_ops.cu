@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/dmtp_ops.cu - see include/basalt/models/qwen4exp/kernels/dmtp_ops.hpp.
 #include "basalt/models/qwen4exp/kernels/dmtp_ops.hpp"
+#include "basalt/maca/maca_compat.cuh"
 
 #include "basalt/log.hpp"
 
@@ -27,7 +28,7 @@ __device__ __forceinline__ float row_sum_sq(const float* row, int n, float (&v)[
         ss = fmaf(v[j], v[j], ss);
     }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);
+    for (int o = 16; o > 0; o >>= 1) ss += basalt_shfl_down(ss, o, 32);
     if ((tid & 31) == 0) red[tid >> 5] = ss;
     __syncthreads();
     float t = 0.0f;
@@ -102,7 +103,7 @@ __device__ __forceinline__ void hc_combine_stage(float* x, const float* y, const
             float s = 0.0f;
             for (int64_t c = ti; c < N; c += kThreads) s = fmaf(bf16f(b[(int64_t) i * N + c]), xr[i * N + c], s);
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+            for (int o = 16; o > 0; o >>= 1) s += basalt_shfl_down(s, o, 32);
             if ((ti & 31) == 0) red[ti >> 5] = s;
             __syncthreads();
             if (ti == 0) {

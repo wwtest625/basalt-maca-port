@@ -3,6 +3,7 @@
 // kernel and the router that plans its rows itself (native_router_plan).
 #pragma once
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/maca/maca_compat.cuh"
 #include <cstdint>
 
 namespace basalt::kernels {
@@ -50,10 +51,10 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
         for (int c = 0; c < n; c += 32) {
             const int j = c + tid;
             const int x = j < n ? s_ids[j] : -1;
-            unsigned same = __ballot_sync(0xffffffffu, j < n);   // the lanes of x: ten ballots (match.any is slow)
+            unsigned same = basalt_ballot32(j < n);   // the lanes of x: ten ballots (match.any is slow)
 #pragma unroll
             for (int bit = 0; bit < 10; ++bit) {
-                const unsigned set = __ballot_sync(0xffffffffu, (x >> bit) & 1);
+                const unsigned set = basalt_ballot32((x >> bit) & 1);
                 same &= (x >> bit) & 1 ? set : ~set;
             }
             if (j < n) {
@@ -98,7 +99,7 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
         int ig = wg[0] + wg[1], ie = we[0] + we[1];
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int vg = __shfl_up_sync(0xffffffffu, ig, o), ve = __shfl_up_sync(0xffffffffu, ie, o);
+            const int vg = basalt_shfl_up(ig, o, 32), ve = basalt_shfl_up(ie, o, 32);
             if (lane >= o) { ig += vg; ie += ve; }
         }
         if (lane == 31) { s_wg[warp] = ig; s_we[warp] = ie; }
@@ -108,7 +109,7 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
             const int g_in = g, e_in = en;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int vg = __shfl_up_sync(0xffffffffu, g, o), ve = __shfl_up_sync(0xffffffffu, en, o);
+                const int vg = basalt_shfl_up(g, o, 32), ve = basalt_shfl_up(en, o, 32);
                 if (lane >= o) { g += vg; en += ve; }
             }
             s_wg[lane] = g - g_in;   // the warps before: exclusive

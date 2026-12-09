@@ -1,5 +1,6 @@
 // qsa_dec_attn_body.inc - the code of qsa_dec_attn.cu, included once per shape: Q4_NS names the namespace of the copy and Q4_SHAPE the
 // shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
+#include "basalt/maca/maca_compat.cuh"
 namespace Q4_NS {
 namespace {
 
@@ -28,12 +29,12 @@ int max_draft_chunks(int64_t cap) {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += basalt_shfl_xor(v, o, 32);
     return v;
 }
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, basalt_shfl_xor(v, o, 32));
     return v;
 }
 
@@ -45,23 +46,23 @@ __device__ __forceinline__ float reduce12(const float (&part)[16], int lane) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const bool hi = (lane & 16) != 0;
-        r8[i] = (hi ? part[i + 8] : part[i]) + __shfl_xor_sync(0xffffffffu, hi ? part[i] : part[i + 8], 16);
+        r8[i] = (hi ? part[i + 8] : part[i]) + basalt_shfl_xor(hi ? part[i] : part[i + 8], 16, 32);
     }
     float r4[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const bool hi = (lane & 8) != 0;
-        r4[i] = (hi ? r8[i + 4] : r8[i]) + __shfl_xor_sync(0xffffffffu, hi ? r8[i] : r8[i + 4], 8);
+        r4[i] = (hi ? r8[i + 4] : r8[i]) + basalt_shfl_xor(hi ? r8[i] : r8[i + 4], 8, 32);
     }
     float r2[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const bool hi = (lane & 4) != 0;
-        r2[i] = (hi ? r4[i + 2] : r4[i]) + __shfl_xor_sync(0xffffffffu, hi ? r4[i] : r4[i + 2], 4);
+        r2[i] = (hi ? r4[i + 2] : r4[i]) + basalt_shfl_xor(hi ? r4[i] : r4[i + 2], 4, 32);
     }
     const bool hi2 = (lane & 2) != 0;
-    const float r1 = (hi2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi2 ? r2[0] : r2[1], 2);
-    return r1 + __shfl_xor_sync(0xffffffffu, r1, 1);
+    const float r1 = (hi2 ? r2[1] : r2[0]) + basalt_shfl_xor(hi2 ? r2[0] : r2[1], 2, 32);
+    return r1 + basalt_shfl_xor(r1, 1, 32);
 }
 __device__ __forceinline__ int head_of_lane(int lane) {
     return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
@@ -1025,8 +1026,8 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 float mx0 = fmaxf(x0, x2), mx1 = fmaxf(x1, x3);
 #pragma unroll
                 for (int o = 4; o <= 16; o <<= 1) {
-                    mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, o));
-                    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, o));
+                    mx0 = fmaxf(mx0, basalt_shfl_xor(mx0, o, 32));
+                    mx1 = fmaxf(mx1, basalt_shfl_xor(mx1, o, 32));
                 }
                 const float mn0 = fmaxf(m_run[0], mx0), mn1 = fmaxf(m_run[1], mx1);
                 // a head with no valid entry yet keeps -inf: zero probabilities, scale one
@@ -1042,8 +1043,8 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 const uint32_t pk0 = pack_h2(p0, p1), pk1 = pack_h2(p2, p3);
                 const int src = lid * 8 + gid / 2;
                 const unsigned sel = (gid & 1) ? 0x7632 : 0x5410;
-                pb[0] = __byte_perm(__shfl_sync(0xffffffffu, pk0, src), __shfl_sync(0xffffffffu, pk0, src + 4), sel);
-                pb[1] = __byte_perm(__shfl_sync(0xffffffffu, pk1, src), __shfl_sync(0xffffffffu, pk1, src + 4), sel);
+                pb[0] = __byte_perm(basalt_shfl(pk0, src, 32), basalt_shfl(pk0, src + 4, 32), sel);
+                pb[1] = __byte_perm(basalt_shfl(pk1, src, 32), basalt_shfl(pk1, src + 4, 32), sel);
             }
             v_wait(issued + (more ? 1 : 0) - (2 * i + 2));
             __syncthreads();   // the K tile read, V's codes here
@@ -1068,8 +1069,8 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         }
 #pragma unroll
         for (int o = 4; o <= 16; o <<= 1) {
-            l_run[0] += __shfl_xor_sync(0xffffffffu, l_run[0], o);
-            l_run[1] += __shfl_xor_sync(0xffffffffu, l_run[1], o);
+            l_run[0] += basalt_shfl_xor(l_run[0], o, 32);
+            l_run[1] += basalt_shfl_xor(l_run[1], o, 32);
         }
         // warp 1's partial into warp 0's: weights from the larger maximum, acc0 * w0 + acc1 * w1
         VCombine<RP>& cb = *reinterpret_cast<VCombine<RP>*>(smem_raw);

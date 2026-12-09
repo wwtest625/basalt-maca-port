@@ -24,6 +24,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_gdn.hpp"
+#include "basalt/maca/maca_compat.cuh"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstddef>
@@ -37,7 +38,7 @@ constexpr int S = 128;
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        value += __shfl_xor_sync(0xffffffff, value, offset, 32);
+        value += basalt_shfl_xor(value, offset, 32);
     return value;
 }
 

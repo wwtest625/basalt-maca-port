@@ -52,7 +52,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
         const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
         float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        for (int o = 16; o > 0; o >>= 1) d += basalt_shfl_xor(d, o, 32);
         score += d > 0.0f ? d : 0.0f;
     }
     if (lane == 0) {
@@ -300,7 +300,7 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
         const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
         float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        for (int o = 16; o > 0; o >>= 1) d += basalt_shfl_xor(d, o, 32);
         score += d > 0.0f ? d : 0.0f;
     }
     if (lane == 0) {
@@ -423,8 +423,8 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float v = fmaxf(acc[n][j], 0.f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                v += basalt_shfl_xor(v, 4, 32);
+                v += basalt_shfl_xor(v, 8, 32);
                 const int half = j / 2;
                 const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
                 if ((gid & 3) == 0 && qrow[half] < nq && b < nbid[half] && b < max_blocks)
@@ -449,7 +449,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     int x = v;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        const int y = basalt_shfl_up(x, o, 32);
         if (lane >= o) x += y;
     }
     if (lane == 31) s_warp[warp] = x;
@@ -459,7 +459,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
         int z = w;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, z, o);
+            const int y = basalt_shfl_up(z, o, 32);
             if (lane >= o) z += y;
         }
         s_warp[lane] = z - w;               // exclusive per warp
@@ -484,7 +484,7 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int64_t width
     int sfx = loc;                            // inclusive sum over lanes >= this one
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_down_sync(0xffffffffu, sfx, o);
+        const int y = basalt_shfl_down(sfx, o, 32);
         if (lane + o < 32) sfx += y;
     }
     int cum = above + sfx - loc;              // above plus the bins over this lane's
@@ -655,8 +655,8 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        gt += __shfl_xor_sync(0xffffffffu, gt, o);
-        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+        gt += basalt_shfl_xor(gt, o, 32);
+        eq += basalt_shfl_xor(eq, o, 32);
     }
     if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
     __syncthreads();
@@ -682,7 +682,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         int pe = my_eq;                               // tied cells up to and with this lane
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, pe, o);
+            const int y = basalt_shfl_up(pe, o, 32);
             if (lane >= o) pe += y;
         }
         const int left = eq_budget - (run_eq + pe - my_eq);
@@ -691,7 +691,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         int ps = my_sel;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, ps, o);
+            const int y = basalt_shfl_up(ps, o, 32);
             if (lane >= o) ps += y;
         }
         int32_t* dst = out + run_sel + ps - my_sel;
@@ -762,7 +762,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
                 const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
                 float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                for (int o = 16; o > 0; o >>= 1) d += basalt_shfl_xor(d, o, 32);
                 score += d > 0.0f ? d : 0.0f;
             }
             if (lane == 0) {
@@ -778,14 +778,14 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
 // Lane 0 returns the relu-sum over the heads in head order.
 __device__ __forceinline__ float heads_score(float a0, float a1, float a2, float a3, int lane) {
     const bool hi = (lane & 16) != 0, b = (lane & 8) != 0;
-    const float r0 = __shfl_xor_sync(0xffffffffu, hi ? a0 : a2, 16);
-    const float r1 = __shfl_xor_sync(0xffffffffu, hi ? a1 : a3, 16);
+    const float r0 = basalt_shfl_xor(hi ? a0 : a2, 16, 32);
+    const float r1 = basalt_shfl_xor(hi ? a1 : a3, 16, 32);
     const float e0 = (hi ? a2 : a0) + r0, e1 = (hi ? a3 : a1) + r1;
-    const float r2 = __shfl_xor_sync(0xffffffffu, b ? e0 : e1, 8);
+    const float r2 = basalt_shfl_xor(b ? e0 : e1, 8, 32);
     float f = (b ? e1 : e0) + r2;
-    f += __shfl_xor_sync(0xffffffffu, f, 4);
-    f += __shfl_xor_sync(0xffffffffu, f, 2);
-    f += __shfl_xor_sync(0xffffffffu, f, 1);
+    f += basalt_shfl_xor(f, 4, 32);
+    f += basalt_shfl_xor(f, 2, 32);
+    f += basalt_shfl_xor(f, 1, 32);
     const float r = f > 0.0f ? f : 0.0f;
     const float g1 = __shfl_sync(0xffffffffu, r, 8), g2 = __shfl_sync(0xffffffffu, r, 16),
                 g3 = __shfl_sync(0xffffffffu, r, 24);
@@ -908,7 +908,7 @@ __device__ __forceinline__ unsigned long long cl_excl_scan64(unsigned long long 
     unsigned long long x = v;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const unsigned long long y = __shfl_up_sync(0xffffffffu, x, o);
+        const unsigned long long y = basalt_shfl_up(x, o, 32);
         if (lane >= o) x += y;
     }
     if (lane == 31) s_warp[warp] = x;
@@ -918,7 +918,7 @@ __device__ __forceinline__ unsigned long long cl_excl_scan64(unsigned long long 
         unsigned long long z = w;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const unsigned long long y = __shfl_up_sync(0xffffffffu, z, o);
+            const unsigned long long y = basalt_shfl_up(z, o, 32);
             if (lane >= o) z += y;
         }
         s_warp[lane] = z - w;
@@ -1069,7 +1069,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                 tj += wtail - R;
             int stotal = tj;
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) stotal += __shfl_xor_sync(0xffffffffu, stotal, o);
+            for (int o = 16; o > 0; o >>= 1) stotal += basalt_shfl_xor(stotal, o, 32);
             if (lane < CL_N)
                 st_async1(cl_map32(smem_u32(&stot[pass][rank]), (unsigned) lane), stotal,
                           cl_map32(smem_u32(&mbar[3 * pass + 1]), (unsigned) lane));
@@ -1080,7 +1080,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
             int incl = sv;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int y = __shfl_up_sync(0xffffffffu, incl, o);
+                const int y = basalt_shfl_up(incl, o, 32);
                 if (lane >= o) incl += y;
             }
             const int excl = incl - sv;
@@ -1095,7 +1095,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                 int x = tj;
 #pragma unroll
                 for (int o = 1; o < 32; o <<= 1) {
-                    const int y = __shfl_down_sync(0xffffffffu, x, o);
+                    const int y = basalt_shfl_down(x, o, 32);
                     if (lane + o < 32) x += y;
                 }
                 const int ex = x - tj;
@@ -1480,8 +1480,8 @@ __device__ __forceinline__ void tp_keys_stage(int64_t cta, const float* __restri
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        sh = __dadd_ru(sh, __shfl_xor_sync(0xffffffffu, sh, o));
-        sl = __dadd_ru(sl, __shfl_xor_sync(0xffffffffu, sl, o));
+        sh = __dadd_ru(sh, basalt_shfl_xor(sh, o, 32));
+        sl = __dadd_ru(sl, basalt_shfl_xor(sl, o, 32));
     }
     if (lane == 0) {
         float kh = __double2float_ru(__dsqrt_ru(sh)), kl = __double2float_ru(__dsqrt_ru(sl));
@@ -1610,7 +1610,7 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
             int suf = local;                          // cells in this lane's digits and every higher one
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int y = __shfl_down_sync(0xffffffffu, suf, o);
+                const int y = basalt_shfl_down(suf, o, 32);
                 if (lane + o < 32) suf += y;
             }
             int cum = above + suf - local, best = -1, best_cum = 0;
@@ -1672,8 +1672,8 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
         double sh = __dmul_ru((double) hx, (double) hx), sl = __dmul_ru((double) lx, (double) lx);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            sh = __dadd_ru(sh, __shfl_xor_sync(0xffffffffu, sh, o));
-            sl = __dadd_ru(sl, __shfl_xor_sync(0xffffffffu, sl, o));
+            sh = __dadd_ru(sh, basalt_shfl_xor(sh, o, 32));
+            sl = __dadd_ru(sl, basalt_shfl_xor(sl, o, 32));
         }
         if (lane == 0) { s_hn[warp][0] = sh; s_hn[warp][1] = sl; }
         if (t == 0) { s_n = 0; s_bad = 0; }
@@ -1746,8 +1746,8 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        wf += __shfl_xor_sync(0xffffffffu, wf, o);
-        emax = fmaxf(emax, __shfl_xor_sync(0xffffffffu, emax, o));
+        wf += basalt_shfl_xor(wf, o, 32);
+        emax = fmaxf(emax, basalt_shfl_xor(emax, o, 32));
     }
     bad = __any_sync(0xffffffffu, bad);
     if (lane == 0) { s_wf[warp] = wf; s_e[warp] = emax; if (bad) s_bad = 1; }

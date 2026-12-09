@@ -834,13 +834,15 @@ void q80p_unpack(void* rows, int n_in, int64_t n, void* stream) {
 
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
 #ifdef USE_MACA
-    // The wide pass uses mma.sync m16n8k32 via the scalar basalt_mma_s8 fallback.  Slice any window into
-    // at most (kWideFrom - 1) columns so the exact DP4A q80p_rows_kernel handles every column; x is an
-    // array of Q81Block (one per column) and y is column-major (y[col * n_out + row]), so both slice by c0.
-    for (int c0 = 0; c0 < ncols; c0 += kWideFrom - 1) {
-        const int cnt = std::min(kWideFrom - 1, ncols - c0);
-        dispatch(weights, (const uint8_t*) x_q8_1 + (size_t) c0 * sizeof(Q81Block), y + (size_t) c0 * n_out,
-                 n_in, n_out, cnt, nullptr, nullptr, stream, "q80p_mmvq", n_out);
+    // The wide pass uses mma.sync m16n8k32 via the scalar basalt_mma_s8 fallback.  dispatch() natively
+    // supports ncols <= 8 with the exact DP4A q80p_rows_kernel, so slice any wider window into 8-column
+    // tiles.  x is ncols contiguous column planes of (n_in / 32) Q81Block each (see load_xe / input_k_offset),
+    // and y is column-major (y[col * n_out + row]); both offsets must scale by the per-column plane size.
+    constexpr int kStep = 8;
+    for (int c0 = 0; c0 < ncols; c0 += kStep) {
+        const int cnt = std::min(kStep, ncols - c0);
+        dispatch(weights, (const uint8_t*) x_q8_1 + (size_t) c0 * (size_t) (n_in / 32) * sizeof(Q81Block),
+                 y + (size_t) c0 * n_out, n_in, n_out, cnt, nullptr, nullptr, stream, "q80p_mmvq", n_out);
     }
 #else
     if (ncols <= kWideFrom - 1) {

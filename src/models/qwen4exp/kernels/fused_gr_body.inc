@@ -1,5 +1,6 @@
 // fused_gr_body.inc - the code of fused_gr.cu, included once per shape: Q4_NS names the namespace of the copy and Q4_SHAPE the
 // shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
+#include "basalt/maca/maca_compat.cuh"
 namespace Q4_NS {
 namespace {
 
@@ -16,7 +17,7 @@ static_assert(LR % (8 * WARPS) == 0 && LR >= 256 && LR <= 512, "a w_up row is on
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += basalt_shfl_xor(v, o, 32);
     return v;
 }
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }

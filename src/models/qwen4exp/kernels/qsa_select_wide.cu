@@ -5,6 +5,7 @@
 // kernels hold four.  The tensor-core and two-pass scorers and the register kernels are built for 128 and decline this
 // geometry; this is the one that runs it.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/maca/maca_compat.cuh"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/log.hpp"
 
@@ -29,7 +30,7 @@ __device__ __forceinline__ float score_block(const float* key, const float* q, i
         float d = k0.x * q0.x + k0.y * q0.y + k0.z * q0.z + k0.w * q0.w;
         d += k1.x * q1.x + k1.y * q1.y + k1.z * q1.z + k1.w * q1.w;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        for (int o = 16; o > 0; o >>= 1) d += basalt_shfl_xor(d, o, 32);
         score += d > 0.0f ? d : 0.0f;
     }
     return score;

@@ -35,12 +35,12 @@ namespace basalt::kernels {
 namespace {
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
-    for (int mask = 16; mask; mask >>= 1) value += __shfl_xor_sync(0xffffffffu, value, mask, 32);
+    for (int mask = 16; mask; mask >>= 1) value += basalt_shfl_xor(value, mask, 32);
     return value;
 }
 __device__ __forceinline__ float warp_max(float value) {
 #pragma unroll
-    for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
+    for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, basalt_shfl_xor(value, mask, 32));
     return value;
 }
 // REG = experts / 32 (16: 512 experts, 8: 256), KT = experts picked
@@ -79,8 +79,8 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
         }
 #pragma unroll
         for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            const float other = basalt_shfl_xor(best, mask, 32);
+            const int other_id = basalt_shfl_xor(expert, mask, 32);
             if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
         }
         if ((expert & 31) == lane) {
@@ -295,10 +295,10 @@ __global__ void route_prior(const float* logits, ResidentTabs held, float boost,
         }
 #pragma unroll
         for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const float other_prob = __shfl_xor_sync(0xffffffffu, prob, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-            const int other_in = __shfl_xor_sync(0xffffffffu, in, mask, 32);
+            const float other = basalt_shfl_xor(best, mask, 32);
+            const float other_prob = basalt_shfl_xor(prob, mask, 32);
+            const int other_id = basalt_shfl_xor(expert, mask, 32);
+            const int other_in = basalt_shfl_xor(in, mask, 32);
             if (other > best || (other == best && other_id < expert)) { best = other; prob = other_prob; expert = other_id; in = other_in; }
         }
         if ((expert & 31) == lane) {

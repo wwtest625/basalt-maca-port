@@ -627,7 +627,7 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
             oc[k] = __bfloat162float(y[base + lane + 32 * k]);
             float sp = oc[k] * oc[k];
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffu, sp, o);
+            for (int o = 16; o > 0; o >>= 1) sp += basalt_shfl_xor(sp, o, 32);
             w[k] = sp;
         }
         const float ss = w[0] + w[1] + w[2] + w[3];
@@ -652,7 +652,7 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
     }
     if constexpr (Out != NormOut::Half) {
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, basalt_shfl_xor(m, o, 32));
         if (lane == 0) red[warp] = m;
         __syncthreads();
         float amax = 0.0f;
@@ -795,39 +795,39 @@ __global__ void maca_gdn_delta_kernel(float* __restrict__ state, const float* __
                                       const QkChunk* __restrict__ qk, const float* __restrict__ gate,
                                       const float* __restrict__ beta, __nv_bfloat16* __restrict__ y, int T) {
     const int head = blockIdx.x, j = threadIdx.x;
-    const int kh = head / (HV / HK);
+    const int kh = head % HK;
     const int chunks = (T + CK - 1) / CK;
-    const size_t rs = (size_t) HK * HV * S;
+    const size_t rs = (size_t) HV * S;
     const int C = conv_channels<HV>();
     const int ch = 2 * HK * S + head * S + j;
     const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
     const float w[4] = {wv.x, wv.y, wv.z, wv.w};
     float x0 = history[ch * 3], x1 = history[ch * 3 + 1], x2 = history[ch * 3 + 2];
     float st[S];
-    for (int i = 0; i < S; ++i) st[i] = state[(size_t) kh * rs + (size_t) head * S + i];
+    for (int i = 0; i < S; ++i) st[i] = state[(size_t) i * rs + (size_t) head * S + j];
     const float out_scale = rsqrtf((float) S);
     for (int t = 0; t < T; ++t) {
         const int chunk = t / CK, local = t % CK;
         const QkChunk& Q = qk[(size_t) kh * chunks + chunk];
         const float x = ld1(qkv + (int64_t) t * C + ch);
-        const float v = conv_silu<__nv_bfloat16>(x0, x1, x2, x, w);
+        const float v = conv_silu<In>(x0, x1, x2, x, w);
         x0 = x1; x1 = x2; x2 = x;
         const float dec = expf(gate[(int64_t) t * HV + head]);
         float sk = 0.0f, o = 0.0f;
         for (int i = 0; i < S; ++i) {
             st[i] *= dec;
-            const float kk = __bfloat162float(Q.k[local * S + i]);
+            const float kk = __bfloat162float(Q.k[vector_index(local, i)]);
             sk = fmaf(st[i], kk, sk);
         }
         const float d = (v - sk) * beta[(int64_t) t * HV + head];
         for (int i = 0; i < S; ++i) {
-            const float kk = __bfloat162float(Q.k[local * S + i]);
+            const float kk = __bfloat162float(Q.k[vector_index(local, i)]);
             st[i] = fmaf(kk, d, st[i]);
-            o = fmaf(st[i], __bfloat162float(Q.q[local * S + i]), o);
+            o = fmaf(st[i], __bfloat162float(Q.q[vector_index(local, i)]), o);
         }
         y[(int64_t) t * HV * S + head * S + j] = __float2bfloat16_rn(o * out_scale);
     }
-    for (int i = 0; i < S; ++i) state[(size_t) kh * rs + (size_t) head * S + i] = st[i];
+    for (int i = 0; i < S; ++i) state[(size_t) i * rs + (size_t) head * S + j] = st[i];
 }
 #endif  // USE_MACA
 

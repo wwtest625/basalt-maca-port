@@ -165,7 +165,15 @@ const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
         MmqPlan p;
         const auto& lay = basalt::kernels::cpu::expert_layout();
+#ifdef USE_MACA
+        // TODO(MACA-ACCURACY): MMQ / fused MoE paths use scalar pseudo-MMA or NVFP4 stubs on MACA.
+        // Disable MMQ at the source so mmq_plan().any == false and p.fallback == true: buffer
+        // allocation (fused_layout / fp4_fused_layout), flags and experts.cpp agree on the exact
+        // grouped fp16 path through Gemm::f16 (real mcBLAS).
+        const bool on = false;
+#else
         const bool on = mmq::built();
+#endif
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
         p.fallback = !on || layers <= 0;

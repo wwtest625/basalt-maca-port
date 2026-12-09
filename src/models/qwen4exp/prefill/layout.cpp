@@ -119,9 +119,16 @@ uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes) {
 // hybrid, no Q4 or K8V5 pools) on the union kernels' geometry.  The other KV forms keep the FP32 rows and the decode
 // kernels' fallbacks.
 bool qsa_bf16_layout(const core::SessionState& ss, const basalt::kernels::QsaShapes& s, int64_t cap) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): the BF16 union-attention kernel is stubbed on MACA; keep the FP32 rows so
+    // qsa.cpp falls back to exact qsa_decode_attn_batch + the separate gate.
+    (void) ss; (void) s; (void) cap;
+    return false;
+#else
     const core::QsaState& q = ss.qsa_states[ss.qsa_primary()];
     return !q.kv_rot && !q.kv_hybrid && !q.kv_q4 && !q.kv_k8v5 && s.head_dim == 256 && s.n_head == 8 * s.n_head_kv &&
            s.n_head_kv <= 8 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
+#endif
 }
 // The bytes of `attn`: the attention's FP32 rows, or on the BF16 path (`bf`) the union tiles; in both the partitioned
 // select's candidates, of at least kSelectSlice queries at the capacity's depth.  A short chunk at a long context

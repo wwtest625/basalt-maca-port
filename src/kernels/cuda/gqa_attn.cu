@@ -2017,9 +2017,70 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
     check("gqa_prompt_attn_bf16");
 }
 
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): replace the mma.sync/ldmatrix prompt kernels with a straightforward FP32
+// QK^T + online softmax + PV kernel.  One block per (token, query head); each thread owns one value
+// channel d and reduces the dot products over d with warp/block reductions.  Math is exact: K/V are
+// decoded to FP32, scores and softmax accumulators are FP32.
+__global__ void maca_prompt_attn_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc,
+                                        const uint16_t* __restrict__ vc, int n_head, int n_kv, int64_t pos0,
+                                        int T, float* __restrict__ out, KvInt8 q8) {
+    const int t = blockIdx.x, h = blockIdx.y;
+    const int d = threadIdx.x;
+    if (t >= T || h >= n_head || d >= HD) return;
+    const int kvh = h / (n_head / n_kv);
+    const float scale = 1.0f / sqrtf((float) HD);
+    const float qv = q[(t * n_head + h) * HD + d];
+    float m = -INFINITY, l = 0.0f, acc = 0.0f;
+    __shared__ float sm[256];
+    const int64_t hi = pos0 + T;
+    for (int64_t ce = pos0; ce < hi; ++ce) {
+        float k = 0.0f;
+        if (q8.k) {
+            const int8_t* kb = kv_head((const int8_t*) q8.k, q8.cs, ce, n_kv, kvh, HD);
+            k = (float) kb[d] * __half2float(__ushort_as_half(kv_head((const uint16_t*) q8.ks, q8.cs, ce, n_kv, kvh, HD / 64)[d / 64]));
+        } else {
+            k = __half2float(kv_head((const __half*) kc, q8.cs, ce, n_kv, kvh, HD)[d]);
+        }
+        sm[d] = qv * k * scale;
+        __syncthreads();
+        // block sum of scores
+        for (int o = 128; o > 0; o >>= 1) { if (d < o) sm[d] += sm[d + o]; __syncthreads(); }
+        const float score = sm[0];
+        const float nm = fmaxf(m, score);
+        const float corr = (m == -INFINITY) ? 0.0f : expf(m - nm);
+        const float w = expf(score - nm);
+        l = l * corr + w;
+        float v;
+        if (q8.k) {
+            const int8_t* vb = kv_head((const int8_t*) q8.v, q8.cs, ce, n_kv, kvh, HD);
+            v = (float) vb[d] * __half2float(__ushort_as_half(kv_head((const uint16_t*) q8.vs, q8.cs, ce, n_kv, kvh, HD / 64)[d / 64]));
+        } else {
+            v = __half2float(kv_head((const __half*) vc, q8.cs, ce, n_kv, kvh, HD)[d]);
+        }
+        acc = acc * corr + w * v;
+        m = nm;
+    }
+    out[(t * n_head + h) * HD + d] = acc / l;
+}
+#endif  // USE_MACA
+
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8, float* split_scratch, size_t split_floats,
                      KvFar far_kv) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): exact FP32 prompt attention (no mma/ldmatrix/pseudo-MMA paths).
+    (void) split_scratch; (void) split_floats; (void) far_kv;
+    if (T <= 0) return;
+    if (n_head % n_kv != 0 || pos0 + T > INT32_MAX || q8.fp4 || q8.k8v5) {
+        basalt::log::error("basalt", "gqa_prompt_attn: unsupported layout on MACA");
+        std::exit(1);
+    }
+    maca_prompt_attn_kernel<<<dim3((unsigned) T, (unsigned) n_head), HD, 0, (cudaStream_t) stream>>>(
+        q, k_cache, v_cache, n_head, n_kv, pos0, (int) T, out, q8);
+    check("gqa_prompt_attn (MACA exact)");
+    return;
+#else
     if (T <= 0) return;
     if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX || q8.fp4) {
         basalt::log::error("basalt", "gqa_prompt_attn: unsupported head layout or cell count (an NVFP4 cache: kv4_to_int8 first)");
@@ -2050,6 +2111,7 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                                                                          n_head, n_kv, pos0, T, out, far_kv, q8.cs);
     }
     check("gqa_prompt_attn");
+#endif
 }
 
 void kv8_rotate_rows(float* x, int64_t rows, void* stream) {

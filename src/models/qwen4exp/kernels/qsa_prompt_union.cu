@@ -1,3 +1,23 @@
+// src/models/qwen4exp/kernels/qsa_prompt_union.cu - MACA port: host entry points.
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): the block-union sparse attention kernel uses mma.sync/TMA fragment pipelines
+// that are not available on MACA.  Return false unconditionally so qsa.cpp falls back to the exact
+// FP32 qsa_decode_attn_batch + the separate gate (m.qsa_bf16 is disabled on MACA; see qsa.cpp).
+// The original CUDA implementation is preserved verbatim in the #else branch below.
+#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+namespace basalt::kernels {
+
+bool qsa_prompt_attn_union(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t,
+                           const QsaShapes&, float*, const float*, uint16_t*, int64_t, void*, uint64_t, void*,
+                           int8_t*, float*) { return false; }
+bool qsa_prompt_attn_union_bf16(const uint16_t*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t,
+                                const QsaShapes&, const uint16_t*, uint16_t*, int64_t, void*, uint64_t, void*,
+                                int8_t*, float*) { return false; }
+uint64_t qsa_prompt_union_scratch_bytes(int64_t) { return 0; }
+void qsa_prompt_union_warm() {}
+
+}  // namespace basalt::kernels
+#else  // !USE_MACA
 // src/models/qwen4exp/kernels/qsa_prompt_union.cu - see include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp.
 //
 // Query-tile block-union sparse GQA for the prompt path, adapted from NInfer (Apache-2.0, see THIRD_PARTY_LICENSES),
@@ -1058,3 +1078,5 @@ bool qsa_prompt_attn_union_bf16(const uint16_t* q, const QsaAttnPools& pools, co
 }
 
 }  // namespace basalt::kernels
+
+#endif  // USE_MACA

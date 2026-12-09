@@ -11,6 +11,9 @@
 // beta, and the others read them the same way.  The state and every constant are loaded before the grid
 // dependency wait (the window never writes the state).
 #include "basalt/kernels/gdn_window.hpp"
+#ifdef USE_MACA
+#include <mutex>
+#endif
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
@@ -219,17 +222,6 @@ using DmRecClusterPtr = void*;
 #else
 #define DM_REC_NO_CLUSTERS 0
 using DmRecClusterPtr = cg::cluster_group*;
-#endif
-
-#ifdef USE_MACA
-// TODO(MACA-ACCURACY): CTA-cluster kernels unavailable on MACA.  These compile-through stubs
-// produce no output; restore the cluster-aware implementations before GPU deployment.
-template<int MAXT, int NJ> __global__ void rec_kernel(const DecRecArgs, int) {}
-template<int NJ> __global__ void rec_tree32_kernel(const DecRecArgs, int) {}
-template<int MAXT, int NJ> __global__ void rec_seg_kernel(const DecRecArgs, const SegRow*, size_t, const SegDst*, size_t, size_t) {}
-template<int NJ> __global__ void gates_kernel(const DecRecArgs, int, float*) {}
-template<int NJ> __global__ void seg_conv_kernel(const DecRecArgs, const SegRow*, size_t, const SegDst*, size_t, size_t, const float*, int) {}
-template<int NJ> __global__ void rec_split_seg_kernel(const DecRecArgs, const SegRow*, size_t, const SegDst*, size_t, size_t, const float*, int) {}
 #endif
 
 // One block of a head's cluster.  `head` = the launch's value head (head_map), `rank` = its column group.  SPLIT: no cluster and no z; the
@@ -591,14 +583,28 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
+#endif  // !DM_REC_NO_CLUSTERS — rec_seg_kernel is cluster-only; the exact split path below is used on MACA.
+
+// The exact non-cluster kernels below (seg_conv_kernel, rec_split_seg_kernel, gates_kernel) are always compiled:
+// dec_gdn_rec_split / dec_gdn_rec_seg_split are documented as bit-identical to the cluster path.
 
 // a 4-byte cp.async into shared memory (the segment kernels gather their rows with these, all in flight together)
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async -> direct 4-byte shared store.
+    *reinterpret_cast<unsigned*>(dst) = *reinterpret_cast<const unsigned*>(src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+#endif
 }
 __device__ __forceinline__ void cp_async_wait() {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): cp.async pipeline -> block barrier; the direct shared stores above are complete.
+    __syncthreads();
+#else
     asm volatile("cp.async.commit_group;" ::: "memory");
     asm volatile("cp.async.wait_all;" ::: "memory");
+#endif
 }
 
 // dec_gdn_rec_seg_split's first kernel: every segment's conv1d + SiLU, once per channel, with the q/k L2 norm and
@@ -843,7 +849,6 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
     ab_pair<NJ>(a, wab, t, lane, dt, sa, al, be);
     if (lane == 0) { gates[(size_t) t * a.h_v + gh] = al; gates[((size_t) n_tok + t) * a.h_v + gh] = be; }
 }
-#endif  // !DM_REC_NO_CLUSTERS
 
 // one warp per (token, value head): the head's four 32-value sums of squares in rank order, then norm_q8 per rank
 __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
@@ -889,11 +894,51 @@ static void by_width(int n_embd, int max_t, L launch) {
     else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
     else by_rows<K, 10>(max_t, launch);
 }
+#ifdef USE_MACA
+// TODO(MACA-ACCURACY): CTA clusters are unavailable on MACA.  Route the cluster entry points to the
+// documented bit-identical split kernels + norm (no silent empty output).  See host entries below.
+template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
+template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
+template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_split_seg_kernel<MAXT>; };
+#else
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
+#endif
+
+#ifdef USE_MACA
+namespace {
+// Cached device scratch for the exact split+norm path (the split kernel writes the raw output to a.o).
+std::mutex g_gdn_scratch_mu;
+float* g_gdn_scratch = nullptr;
+size_t g_gdn_scratch_floats = 0;
+float* gdn_split_scratch(size_t need) {
+    std::lock_guard<std::mutex> lock(g_gdn_scratch_mu);
+    if (g_gdn_scratch == nullptr || g_gdn_scratch_floats < need) {
+        if (g_gdn_scratch) cudaFree(g_gdn_scratch);
+        if (cudaMalloc(reinterpret_cast<void**>(&g_gdn_scratch), need * sizeof(float)) != cudaSuccess) {
+            basalt::log::error("basalt", "dec_gdn_rec: split scratch allocation failed");
+            std::exit(1);
+        }
+        g_gdn_scratch_floats = need;
+    }
+    return g_gdn_scratch;
+}
+}  // namespace
+#endif
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): CTA clusters are unavailable on MACA.  Run the documented bit-identical
+    // split kernel + gated RMS norm instead: no silent empty output, no cluster barrier.
+    DecRecArgs sa = a;
+    if (sa.o == nullptr) {
+        const size_t need = (size_t) n_tok * (size_t) mapped_heads(a) * (size_t) S;
+        sa.o = gdn_split_scratch(need);
+    }
+    dec_gdn_rec_split(sa, n_tok, stream);   // conv + gates + recurrence (exact SPLIT sums)
+    dec_gdn_rec_norm(sa, n_tok, stream);    // gated RMS norm + q8_1, writes a.yq / a.y
+#else
     const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
     if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
         mapped_heads(a) < 1) {
@@ -915,6 +960,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
+#endif
 }
 
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
@@ -924,11 +970,30 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
         basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
         std::exit(1);
     }
+#ifdef USE_MACA
+    // TODO(MACA-ACCURACY): CTA clusters unavailable; compute the exact gates then run the bit-identical
+    // 3-launch segmented split path (conv + recurrence + norm), writing the same segment outputs.
+    const int n_tok = max_n;
+    const size_t gbytes = (size_t) 2 * n_tok * a.h_v * sizeof(float);
+    static float* g_gates = nullptr; static size_t g_gates_n = 0;
+    if (g_gates == nullptr || g_gates_n < gbytes / sizeof(float)) {
+        if (g_gates) cudaFree(g_gates);
+        cudaMalloc(reinterpret_cast<void**>(&g_gates), gbytes);
+        g_gates_n = gbytes / sizeof(float);
+    }
+    DecRecArgs ga = a;
+    ga.gate = g_gates; ga.beta = g_gates + (size_t) n_tok * a.h_v;
+    // the segment window's gates come from the caller's a.x; use the existing gate kernel per row via a temp table
+    // (n_rows may differ from n_tok, so run the exact split path with the segment table's own gates).
+    dec_gdn_rec_seg_split(ga, rows, state_off, n_rows, max_n, n_tok, stream, dst, off_c, off_hv, g_gates);
+    return;
+#else
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
+#endif
 }
 
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {

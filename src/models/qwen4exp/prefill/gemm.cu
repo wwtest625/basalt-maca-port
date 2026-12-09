@@ -64,7 +64,7 @@ constexpr int TH_SMEM = TH_ST * (TH_BM + TH_BN) * TH_BK * 2;
 __device__ __forceinline__ int th_at(int row, int ch) { return row * TH_BK + ((ch ^ (row & 7)) << 3); }
 __device__ __forceinline__ void th_cp16(void* smem, const void* gmem, bool valid) {
 #ifdef USE_MACA
-    // TODO(MACA-ACCURACY): cp.async -> direct shared store; no async pipeline.
+    // TODO(MACA-ACCURACY) [dead on USE_MACA: thin() is bypassed by thin_fits()==false]: cp.async -> direct shared store; no async pipeline.
     if (valid) basalt_cp16(smem, gmem);
 #else
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
@@ -73,7 +73,7 @@ __device__ __forceinline__ void th_cp16(void* smem, const void* gmem, bool valid
 }
 __device__ __forceinline__ void th_ldsm4(uint32_t (&r)[4], const void* smem) {
 #ifdef USE_MACA
-    // TODO(MACA-ACCURACY): scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
+    // TODO(MACA-ACCURACY) [dead on USE_MACA: thin() is bypassed by thin_fits()==false]: scalar ldmatrix fallback; replace with MATLASS/mcBLAS.
     basalt_ldmatrix4(r[0], r[1], r[2], r[3], smem);
 #else
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
@@ -85,7 +85,7 @@ __device__ __forceinline__ void th_ldsm4(uint32_t (&r)[4], const void* smem) {
 template <bool F16>
 __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #ifdef USE_MACA
-    // TODO(MACA-ACCURACY): scalar f16/bf16 MMA fallback; replace with MATLASS/mcBLAS.
+    // TODO(MACA-ACCURACY) [dead on USE_MACA: thin() is bypassed by thin_fits()==false]: scalar f16/bf16 MMA fallback; replace with MATLASS/mcBLAS.
     basalt_mma_f16(d, a, b0, b1);
 #else
     if constexpr (F16)
@@ -137,7 +137,7 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
             th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), W + (ok ? (int64_t) (n0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
         }
 #ifdef USE_MACA
-        basalt_cp_commit();  // TODO(MACA-ACCURACY): cp.async commit -> block barrier.
+        basalt_cp_commit();  // TODO(MACA-ACCURACY) [dead on USE_MACA: thin() is bypassed by thin_fits()==false]: cp.async commit -> block barrier.
 #else
         asm volatile("cp.async.commit_group;\n" ::);
 #endif
@@ -147,7 +147,7 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
     for (int s = 0; s < TH_ST - 1; ++s) {
         if (s < KT) load(s, s);
 #ifdef USE_MACA
-        else basalt_cp_commit();  // TODO(MACA-ACCURACY): cp.async commit -> block barrier.
+        else basalt_cp_commit();  // TODO(MACA-ACCURACY) [dead on USE_MACA: thin() is bypassed by thin_fits()==false]: cp.async commit -> block barrier.
 #else
         else asm volatile("cp.async.commit_group;\n" ::);
 #endif
@@ -155,14 +155,14 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
 #pragma unroll 1
     for (int kt = 0; kt < KT; ++kt) {
 #ifdef USE_MACA
-        basalt_cp_wait();  // TODO(MACA-ACCURACY): cp.async wait -> block barrier.
+        basalt_cp_wait();  // TODO(MACA-ACCURACY) [dead on USE_MACA: thin() is bypassed by thin_fits()==false]: cp.async wait -> block barrier.
 #else
         asm volatile("cp.async.wait_group %0;\n" ::"n"(TH_ST - 2));
 #endif
         __syncthreads();
         if (kt + TH_ST - 1 < KT) load((kt + TH_ST - 1) % TH_ST, kt + TH_ST - 1);
 #ifdef USE_MACA
-        else basalt_cp_commit();  // TODO(MACA-ACCURACY): cp.async commit -> block barrier.
+        else basalt_cp_commit();  // TODO(MACA-ACCURACY) [dead on USE_MACA: thin() is bypassed by thin_fits()==false]: cp.async commit -> block barrier.
 #else
         else asm volatile("cp.async.commit_group;\n" ::);
 #endif
@@ -198,8 +198,15 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
 constexpr int64_t kThinMaxN = 256;
 // the thin kernel's operands: K a whole number of steps, 16-byte aligned rows
 bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float beta) {
+#ifdef USE_MACA
+    // On MACA the hand-written thin() kernel uses scalar MMA fallbacks (not warp-cooperative tensor cores).
+    // Never take it: let Gemm::product use the real cublasLtMatmul / cublasGemmEx from libmcblasLt/libmcblas.
+    (void) X; (void) W; (void) N; (void) K; (void) beta;
+    return false;
+#else
     return N <= kThinMaxN && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
            (beta == 0.0f || beta == 1.0f);
+#endif
 }
 void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s);
 void thin(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,

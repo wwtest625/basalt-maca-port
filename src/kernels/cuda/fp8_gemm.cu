@@ -1,24 +1,212 @@
-// src/kernels/cuda/fp8_gemm.cu - MACA port: host entry points.
+// src/kernels/cuda/fp8_gemm.cu - MACA port: real mcBLAS FP8 (row-scaled E4M3) projection.
 #ifdef USE_MACA
-// TODO(MACA-ACCURACY): FP8 TMA GEMM (NInfer tensor-map + mma) is not available on MACA.  These
-// compile-through stubs implement the basalt::kernels API declared in basalt/kernels/fp8_gemm.hpp
-// with no computation.  Phase 4 will replace them with mcBLASLt FP8 GEMM + MACA quantization.
+// Row-scaled E4M3(x) times row-scaled E4M3(w), computed exactly by:
+//   (a) software IEEE E4M3FN encode/decode kernels (no FP8 tensor cores on MACA),
+//   (b) libmcblas cublasGemmEx with BF16 operands and FP32 accumulate,
+//   (c) exact epilogues applying the two row scales and the requested output form.
+// No tensor-map / mma.sync path is used; original CUDA code is preserved in the #else branch.
 #include "basalt/kernels/fp8_gemm.hpp"
-#include <cstdint>
-#include <cstring>
+#include "basalt/log.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cublas_v2.h>
+#include <mutex>
 
 namespace basalt::kernels {
+namespace {
 
-void fp8_a8_quantize_bf16(const std::uint16_t*, int, int, std::uint8_t*, float*, void*) {}
-void fp8_a8_quantize_f32(const float*, int, int, std::uint8_t*, float*, void*) {}
-void fp8_a8_gemm_bf16(const Fp8A8Gemm&, std::uint16_t*, void*) {}
-void fp8_a8_gemm_f32(const Fp8A8Gemm&, float*, void*) {}
-void fp8_a8_swiglu_bf16(const Fp8A8Gemm&, std::uint16_t*, void*) {}
-void fp8_a8_shared_down_f32(const Fp8A8Gemm&, const float*, const float*, float*, void*) {
-    // TODO(MACA-ACCURACY): the routed-add product is unavailable on MACA; no computation.
+constexpr int kMaxDev = 16;
+std::mutex g_fp8_mu[kMaxDev];
+cublasHandle_t g_fp8_handle[kMaxDev] = {};
+std::uint16_t* g_fp8_xbuf[kMaxDev] = {};   // decoded x [tokens][k] BF16
+std::uint16_t* g_fp8_wbuf[kMaxDev] = {};   // decoded w [rows][k] BF16
+float* g_fp8_prod[kMaxDev] = {};           // products [tokens][rows] FP32
+size_t g_fp8_xbytes[kMaxDev] = {}, g_fp8_wbytes[kMaxDev] = {}, g_fp8_pbytes[kMaxDev] = {};
+
+cublasHandle_t fp8_handle(int dev, cudaStream_t st) {
+    std::lock_guard<std::mutex> lock(g_fp8_mu[dev]);
+    if (g_fp8_handle[dev] == nullptr) {
+        const cublasStatus_t cs = cublasCreate(&g_fp8_handle[dev]);
+        if (cs != CUBLAS_STATUS_SUCCESS) {
+            basalt::log::error("basalt", "fp8 gemm: cublasCreate: status %d", (int) cs);
+            std::exit(1);
+        }
+    }
+    cublasSetStream(g_fp8_handle[dev], st);
+    return g_fp8_handle[dev];
+}
+
+void fp8_buf(int dev, std::uint16_t*& buf, size_t& have, size_t need) {
+    if (buf == nullptr || have < need) {
+        if (buf) cudaFree(buf);
+        if (cudaMalloc(reinterpret_cast<void**>(&buf), need) != cudaSuccess) {
+            basalt::log::error("basalt", "fp8 gemm: scratch allocation failed (%zu bytes)", need);
+            std::exit(1);
+        }
+        have = need;
+    }
+}
+
+// IEEE E4M3FN: sign(1) exp(4, bias 7) mant(3); exp=15 & mant=7 is NaN -> saturated to 448.
+__device__ __forceinline__ std::uint8_t e4m3_encode(float v) {
+    const std::uint32_t u = __float_as_uint(v);
+    const unsigned sign = (u >> 24) & 0x80u;
+    int e = (int) ((u >> 23) & 0xffu) - 127;
+    const std::uint32_t mant = u & 0x7fffffu;
+    if (((u >> 23) & 0xffu) == 0xffu) {   // inf / NaN -> max finite
+        return (std::uint8_t) (sign | 0x7eu);
+    }
+    if (e > 8) return (std::uint8_t) (sign | 0x7eu);        // > 448
+    if (e < -6) {                                            // subnormal or zero
+        if (e < -9) return (std::uint8_t) sign;
+        const std::uint32_t m = (mant | 0x800000u) >> (21 - (e + 9));
+        unsigned r = (m + 1u) >> 1;                          // round to nearest even
+        if (r >= 8) return (std::uint8_t) (sign | 0x0eu);    // carry to min normal
+        return (std::uint8_t) (sign | r);
+    }
+    unsigned r = (mant + 0x1000u + ((mant >> 13) & 1u)) >> 13;  // round mantissa to 3 bits
+    if (r >= 16) { r >>= 1; ++e; }                            // mantissa carry
+    if (e > 8) return (std::uint8_t) (sign | 0x7eu);
+    return (std::uint8_t) (sign | ((unsigned) (e + 7) << 3) | (r & 7u));
+}
+
+__device__ __forceinline__ float e4m3_decode(std::uint8_t c) {
+    const unsigned sign = c & 0x80u, e = (c >> 3) & 0x0fu, m = c & 7u;
+    if (e == 0) {
+        const float v = (float) m * 0.015625f;   // m * 2^-6
+        return sign ? -v : v;
+    }
+    if (e == 15 && m == 7) return 0.0f;           // NaN -> 0 (clamp never produces it)
+    const float p = (1.0f + (float) m * 0.125f) * __int_as_float(((int) (e - 7) + 127) << 23);
+    return sign ? -p : p;
+}
+
+__device__ __forceinline__ float bf16_to_f32(std::uint16_t b) {
+    return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b));
+}
+
+template <class T>
+__global__ void fp8_quantize_kernel(const T* __restrict__ x, int k, std::uint8_t* __restrict__ codes,
+                                    float* __restrict__ scales) {
+    const int row = blockIdx.x;
+    const T* xr = x + (int64_t) row * k;
+    float amax = 0.0f;
+    for (int c = threadIdx.x; c < k; c += blockDim.x)
+        amax = fmaxf(amax, fabsf((float) xr[c]));
+    // block reduce
+    __shared__ float red[256];
+    const int t = threadIdx.x;
+    red[t] = amax;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if (t < o) red[t] = fmaxf(red[t], red[t + o]);
+        __syncthreads();
+    }
+    amax = red[0];
+    const float scale = amax > 0.0f ? amax / 448.0f : 1.0f;
+    const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
+    if (t == 0) scales[row] = scale;
+    for (int c = t; c < k; c += blockDim.x)
+        codes[(int64_t) row * k + c] = e4m3_encode((float) xr[c] * inv);
+}
+
+__global__ void fp8_decode_kernel(const std::uint8_t* __restrict__ codes, std::uint16_t* __restrict__ out,
+                                  int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2bfloat16_rn(e4m3_decode(codes[i]));
+}
+
+__global__ void fp8_epilogue_kernel(const float* __restrict__ prod, const float* __restrict__ xs,
+                                    const std::uint16_t* __restrict__ ws, void* __restrict__ y,
+                                    int rows, int k_tokens, int mode, const float* __restrict__ beta,
+                                    const float* __restrict__ routed) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t) k_tokens * rows;
+    if (i >= total) return;
+    const int r = (int) (i % rows), t = (int) (i / rows);
+    const float scale = xs[t] * bf16_to_f32(ws[r]);
+    float v = __fmul_rn(prod[i], scale);
+    if (mode == 0) {                                   // Store BF16
+        static_cast<std::uint16_t*>(y)[i] = __float2bfloat16_rn(v);
+    } else if (mode == 1) {                            // Store FP32
+        static_cast<float*>(y)[i] = v;
+    } else if (mode == 2) {                            // SwiGLU: rows = gate|up, out width = rows/2
+        const int width = rows / 2;
+        if (r >= width) return;
+        const float gate = v;
+        const float up = __fmul_rn(prod[(int64_t) t * rows + r + width], xs[t] * bf16_to_f32(ws[r + width]));
+        const float silu = gate / (1.0f + expf(-gate));
+        static_cast<std::uint16_t*>(y)[(int64_t) t * width + r] = __float2bfloat16_rn(__fmul_rn(silu, up));
+    } else {                                           // SharedDown: y = (routed?routed:0) + beta[t]*prod
+        const float base = routed ? routed[i] : 0.0f;
+        static_cast<float*>(y)[i] = __fadd_rn(base, __fmul_rn(beta[t], v));
+    }
+}
+
+void run_epilogue(const float* prod, const Fp8A8Gemm& g, void* y, int mode, const float* beta,
+                  const float* routed, cudaStream_t st) {
+    const int64_t total = (int64_t) g.tokens * g.rows;
+    const int block = 256;
+    fp8_epilogue_kernel<<<(unsigned) ((total + block - 1) / block), block, 0, st>>>(
+        prod, g.x_scales, g.w_scales, y, g.rows, g.tokens, mode, beta, routed);
+}
+
+void fp8_product(const Fp8A8Gemm& g, void* out, int mode, const float* beta, const float* routed, void* stream) {
+    if (g.tokens <= 0 || g.rows <= 0 || g.k <= 0) return;
+    const cudaStream_t st = (cudaStream_t) stream;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= kMaxDev) dev = 0;
+    const size_t xn = (size_t) g.tokens * g.k, wn = (size_t) g.rows * g.k;
+    const size_t pn = (size_t) g.tokens * g.rows;
+    std::uint16_t *xb, *wb;
+    float* prod;
+    {
+        std::lock_guard<std::mutex> lock(g_fp8_mu[dev]);
+        fp8_buf(dev, xb, g_fp8_xbytes[dev], xn * sizeof(std::uint16_t));
+        fp8_buf(dev, wb, g_fp8_wbytes[dev], wn * sizeof(std::uint16_t));
+        if (g_fp8_prod[dev] == nullptr || g_fp8_pbytes[dev] < pn * sizeof(float)) {
+            if (g_fp8_prod[dev]) cudaFree(g_fp8_prod[dev]);
+            cudaMalloc(reinterpret_cast<void**>(&g_fp8_prod[dev]), pn * sizeof(float));
+            g_fp8_pbytes[dev] = pn * sizeof(float);
+        }
+        prod = g_fp8_prod[dev];
+    }
+    const int block = 256;
+    fp8_decode_kernel<<<(unsigned) ((xn + block - 1) / block), block, 0, st>>>(g.x, xb, xn);
+    fp8_decode_kernel<<<(unsigned) ((wn + block - 1) / block), block, 0, st>>>(g.w, wb, wn);
+    const float alpha = 1.0f, zero = 0.0f;
+    const cublasStatus_t cs = cublasGemmEx(fp8_handle(dev, st), CUBLAS_OP_T, CUBLAS_OP_N, g.rows, g.tokens, g.k,
+                                           &alpha, wb, CUDA_R_16BF, g.k, xb, CUDA_R_16BF, g.k, &zero, prod,
+                                           CUDA_R_32F, g.rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (cs != CUBLAS_STATUS_SUCCESS) {
+        basalt::log::error("basalt", "fp8 gemm: cublasGemmEx: status %d", (int) cs);
+        std::exit(1);
+    }
+    run_epilogue(prod, g, out, mode, beta, routed, st);
+}
+
+}  // namespace
+
+void fp8_a8_quantize_bf16(const std::uint16_t* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
+    if (tokens <= 0 || k <= 0) return;
+    fp8_quantize_kernel<<<tokens, 256, 0, (cudaStream_t) stream>>>(x, k, codes, scales);
+}
+void fp8_a8_quantize_f32(const float* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
+    if (tokens <= 0 || k <= 0) return;
+    fp8_quantize_kernel<<<tokens, 256, 0, (cudaStream_t) stream>>>(x, k, codes, scales);
+}
+void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) { fp8_product(g, y, 0, nullptr, nullptr, stream); }
+void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) { fp8_product(g, y, 1, nullptr, nullptr, stream); }
+void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) { fp8_product(g, y, 2, nullptr, nullptr, stream); }
+void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* routed, float* y, void* stream) {
+    fp8_product(g, y, 3, beta, routed, stream);
 }
 
 }  // namespace basalt::kernels
+
 #else  // !USE_MACA
 // src/kernels/cuda/fp8_gemm.cu - see include/basalt/kernels/fp8_gemm.hpp.  NInfer's row-scaled A8 TMA GEMM and its
 // activation quantizer (ninfer src/ops/linear/kernels/fp8/fp8_a8.cu, fp8_a8_tma_mma.cuh; Apache-2.0).

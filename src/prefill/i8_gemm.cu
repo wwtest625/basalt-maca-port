@@ -11,6 +11,10 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef USE_MACA
+#include <cublas_v2.h>
+#include <mutex>
+#endif
 #include "basalt/maca/maca_compat.cuh"
 #include "basalt/kernels/dp4a.hpp"
 
@@ -825,6 +829,168 @@ Plan plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64
 }
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// MACA: real mcBLAS INT8 GEMM (cublasGemmEx -> mcblasGemmEx) plus exact epilogues.
+// No scalar/tensor-core fallback: the product is done by libmcblas.so, the scale and
+// store by small exact CUDA kernels, so the bits match the s=amax/127 contract.
+// ---------------------------------------------------------------------------
+#ifdef USE_MACA
+namespace {
+constexpr int kMaxDev = 16;
+std::mutex g_i8_mu[kMaxDev];
+cublasHandle_t g_i8_handle[kMaxDev] = {};
+int8_t* g_i8_scratch[kMaxDev] = {};
+size_t g_i8_scratch_bytes[kMaxDev] = {};
+
+cublasHandle_t i8_handle(int dev, cudaStream_t st) {
+    std::lock_guard<std::mutex> lock(g_i8_mu[dev]);
+    if (g_i8_handle[dev] == nullptr) {
+        const cublasStatus_t cs = cublasCreate(&g_i8_handle[dev]);
+        if (cs != CUBLAS_STATUS_SUCCESS) {
+            basalt::log::error("basalt", "i8 gemm: cublasCreate: status %d", (int) cs);
+            std::exit(1);
+        }
+    }
+    cublasSetStream(g_i8_handle[dev], st);
+    return g_i8_handle[dev];
+}
+
+int* i8_tmp(int dev, size_t need_i32) {
+    std::lock_guard<std::mutex> lock(g_i8_mu[dev]);
+    const size_t bytes = need_i32 * sizeof(int);
+    if (g_i8_scratch[dev] == nullptr || g_i8_scratch_bytes[dev] < bytes) {
+        if (g_i8_scratch[dev]) cudaFree(g_i8_scratch[dev]);
+        if (cudaMalloc(reinterpret_cast<void**>(&g_i8_scratch[dev]), bytes) != cudaSuccess) {
+            basalt::log::error("basalt", "i8 gemm: scratch allocation failed (%zu bytes)", bytes);
+            std::exit(1);
+        }
+        g_i8_scratch_bytes[dev] = bytes;
+    }
+    return reinterpret_cast<int*>(g_i8_scratch[dev]);
+}
+
+// dst[t * ld + r] = (float) sum[t * rows + r] * sa[t] * sw[r], exactly in the order the contract fixes.
+__global__ void i8_epilogue_kernel(const int* __restrict__ sums, const float* __restrict__ sa,
+                                   const float* __restrict__ sw, void* __restrict__ dst, int64_t ld,
+                                   int rows, int tokens, int epi) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t) rows * tokens;
+    if (idx >= total) return;
+    const int r = (int) (idx % (int64_t) rows);
+    const int t = (int) (idx / (int64_t) rows);
+    const float v = __fmul_rn(__fmul_rn((float) sums[idx], sa[t]), sw[r]);
+    if (epi == (int) Epilogue::StoreBF16)
+        static_cast<__nv_bfloat16*>(dst)[t * ld + r] = __float2bfloat16_rn(v);
+    else if (epi == (int) Epilogue::Add) {
+        float* out = static_cast<float*>(dst) + t * ld + r;
+        *out = __fadd_rn(*out, v);
+    } else
+        static_cast<float*>(dst)[t * ld + r] = v;
+}
+
+// row_ids form (tokens <= kGemvMaxT): one int32 dot per (token, row), row_id < 0 -> row 0.
+__global__ void i8_rowids_kernel(const int8_t* __restrict__ w, const int32_t* __restrict__ ids,
+                                 const int8_t* __restrict__ act, int cols, int tokens,
+                                 const float* __restrict__ sa, const float* __restrict__ sw,
+                                 void* __restrict__ dst, int64_t ld, int rows, int epi, int scale_outside) {
+    const int64_t row = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= (int64_t) rows * tokens) return;
+    const int r = (int) (row % (int64_t) rows), t = (int) (row / (int64_t) rows);
+    const int id = ids ? ids[r] : r;
+    const int wr = id >= 0 ? id : 0;
+    const int8_t* wrp = w + (int64_t) wr * cols;
+    const int8_t* ap = act + (int64_t) t * cols;
+    int acc = 0;
+    for (int k = 0; k < cols; ++k) acc += (int) wrp[k] * (int) ap[k];
+    float v;
+    if (scale_outside)
+        v = (float) acc;
+    else
+        v = __fmul_rn(__fmul_rn((float) acc, sa[t]), sw[r]);
+    if (epi == (int) Epilogue::StoreBF16)
+        static_cast<__nv_bfloat16*>(dst)[t * ld + r] = __float2bfloat16_rn(v);
+    else if (epi == (int) Epilogue::Add) {
+        float* out = static_cast<float*>(dst) + t * ld + r;
+        *out = __fadd_rn(*out, v);
+    } else
+        static_cast<float*>(dst)[t * ld + r] = v;
+}
+
+void i8_epilogue(const int* sums, const float* sa, const float* sw, void* dst, int64_t ld, int rows,
+                 int tokens, Epilogue epi, cudaStream_t st) {
+    const int64_t total = (int64_t) rows * tokens;
+    const int block = 256;
+    i8_epilogue_kernel<<<(unsigned) ((total + block - 1) / block), block, 0, st>>>(
+        sums, sa, sw, dst, ld, rows, tokens, (int) epi);
+}
+
+void i8_maca_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens,
+                       Epilogue epi, void* stream) {
+    if (tokens <= 0 || nseg < 1) return;
+    if (nseg > kMaxSegments || w_cols <= 0 || w_cols % 16 != 0) {
+        basalt::log::error("basalt", "i8 gemm: %d segments of %lld columns", nseg, (long long) w_cols);
+        std::exit(1);
+    }
+    const cudaStream_t st = (cudaStream_t) stream;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= kMaxDev) dev = 0;
+    const float* a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& sg = seg[i];
+        const int rows = (int) sg.rows;
+        if (rows <= 0 || sg.rows % 128 != 0) {
+            basalt::log::error("basalt", "i8 gemm: weight rows %lld (must be a multiple of 128)", (long long) sg.rows);
+            std::exit(1);
+        }
+        const float* w_scale = sg.scales ? sg.scales : plane_scales(const_cast<void*>(sg.w), sg.rows, w_cols);
+
+        if (sg.row_ids != nullptr || tokens <= kGemvMaxT) {
+            // Exact int32 accumulation path; row_id < 0 reads row 0.
+            const int block = 256;
+            const int64_t total = (int64_t) rows * tokens;
+            i8_rowids_kernel<<<(unsigned) ((total + block - 1) / block), block, 0, st>>>(
+                static_cast<const int8_t*>(sg.w), sg.row_ids, static_cast<const int8_t*>(act), (int) w_cols,
+                (int) tokens, a_scale, w_scale, sg.dst, sg.ld_dst, rows, (int) epi, 0);
+            continue;
+        }
+
+        // W^T[N,T] = A^T[K,T] * W[K,N]: no row map, exact int32 product from mcBLAS then a scaled epilogue.
+        int* tmp = i8_tmp(dev, (size_t) rows * (size_t) tokens);
+        const int alpha = 1, beta = 0;
+        const cublasStatus_t cs = cublasGemmEx(i8_handle(dev, st), CUBLAS_OP_T, CUBLAS_OP_N, rows, (int) tokens,
+                                               (int) w_cols, &alpha, sg.w, CUDA_R_8I, (int) w_cols, act, CUDA_R_8I,
+                                               (int) w_cols, &beta, tmp, CUDA_R_32I, rows, CUBLAS_COMPUTE_32I,
+                                               CUBLAS_GEMM_DEFAULT);
+        if (cs != CUBLAS_STATUS_SUCCESS) {
+            basalt::log::error("basalt", "i8 gemm: cublasGemmEx: status %d", (int) cs);
+            std::exit(1);
+        }
+        i8_epilogue(tmp, a_scale, w_scale, sg.dst, sg.ld_dst, rows, (int) tokens, epi, st);
+    }
+}
+
+}  // namespace
+
+Route route(const Segment*, int, int64_t, int64_t, Epilogue, size_t) { return Route{}; }
+
+void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
+                    void* stream, void*, size_t) {
+    i8_maca_segmented(seg, nseg, w_cols, act, tokens, epi, stream);
+}
+
+void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
+                    void* stream) {
+    i8_maca_segmented(seg, nseg, w_cols, act, tokens, epi, stream);
+}
+
+void gemm(const void* w, int64_t w_rows, int64_t w_cols, const void* act, int64_t tokens, float* dst, int64_t ld_dst,
+          Epilogue epi, void* stream) {
+    const Segment s{w, w_rows, dst, ld_dst, nullptr};
+    gemm_segmented(&s, 1, w_cols, act, tokens, epi, stream, nullptr, 0);
+}
+
+#else  // !USE_MACA — original CUDA/TMA tensor-core implementation follows verbatim
 Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilogue epi, size_t ws_bytes) {
     Route r;
     if (tokens <= kGemvMaxT) return r;
@@ -904,5 +1070,7 @@ void gemm(const void* w, int64_t w_rows, int64_t w_cols, const void* act, int64_
     const Segment s{w, w_rows, dst, ld_dst, nullptr};
     gemm_segmented(&s, 1, w_cols, act, tokens, epi, stream, nullptr, 0);
 }
+
+#endif  // USE_MACA
 
 }  // namespace basalt::prefill::i8

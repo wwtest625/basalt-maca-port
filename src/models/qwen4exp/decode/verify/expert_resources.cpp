@@ -30,6 +30,10 @@
 namespace basalt::core {
 
 bool Verifier::tile_layer(int64_t l) const {
+#ifdef USE_MACA
+    (void) l;
+    return false;
+#else
     if (!ar_on() || g_ == nullptr || g_->dense() || l < 0) return false;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
@@ -37,6 +41,7 @@ bool Verifier::tile_layer(int64_t l) const {
     const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
     return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.n_embd == 2048 && f.n_ff == 512 &&
            L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16;
+#endif
 }
 using namespace verify_detail;
 

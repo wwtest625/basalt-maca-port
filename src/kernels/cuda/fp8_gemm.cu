@@ -19,35 +19,80 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int kMaxDev = 16;
+constexpr int kMaxStreams = 64;
+struct Fp8StreamCtx {
+    uintptr_t stream_key = 0;
+    bool used = false;
+    cublasHandle_t handle = nullptr;
+    std::uint16_t* xbuf = nullptr;   // decoded x [tokens][k] BF16
+    std::uint16_t* wbuf = nullptr;   // decoded w [rows][k] BF16
+    float* prod = nullptr;           // products [tokens][rows] FP32
+    size_t xbytes = 0, wbytes = 0, pbytes = 0;
+};
 std::mutex g_fp8_mu[kMaxDev];
-cublasHandle_t g_fp8_handle[kMaxDev] = {};
-std::uint16_t* g_fp8_xbuf[kMaxDev] = {};   // decoded x [tokens][k] BF16
-std::uint16_t* g_fp8_wbuf[kMaxDev] = {};   // decoded w [rows][k] BF16
-float* g_fp8_prod[kMaxDev] = {};           // products [tokens][rows] FP32
-size_t g_fp8_xbytes[kMaxDev] = {}, g_fp8_wbytes[kMaxDev] = {}, g_fp8_pbytes[kMaxDev] = {};
+Fp8StreamCtx g_fp8_ctx[kMaxDev][kMaxStreams] = {};
 
-cublasHandle_t fp8_handle(int dev, cudaStream_t st) {
-    std::lock_guard<std::mutex> lock(g_fp8_mu[dev]);
-    if (g_fp8_handle[dev] == nullptr) {
-        const cublasStatus_t cs = cublasCreate(&g_fp8_handle[dev]);
-        if (cs != CUBLAS_STATUS_SUCCESS) {
-            basalt::log::error("basalt", "fp8 gemm: cublasCreate: status %d", (int) cs);
-            std::exit(1);
-        }
-    }
-    cublasSetStream(g_fp8_handle[dev], st);
-    return g_fp8_handle[dev];
-}
-
-void fp8_buf(int dev, std::uint16_t*& buf, size_t& have, size_t need) {
+void fp8_buf(cudaStream_t st, std::uint16_t*& buf, size_t& have, size_t need) {
     if (buf == nullptr || have < need) {
-        if (buf) cudaFree(buf);
+        if (buf) {
+            cudaStreamSynchronize(st);
+            cudaFree(buf);
+        }
         if (cudaMalloc(reinterpret_cast<void**>(&buf), need) != cudaSuccess) {
             basalt::log::error("basalt", "fp8 gemm: scratch allocation failed (%zu bytes)", need);
             std::exit(1);
         }
         have = need;
     }
+}
+
+Fp8StreamCtx& fp8_ctx_for(int dev, cudaStream_t st, size_t xneed, size_t wneed, size_t pneed) {
+    std::lock_guard<std::mutex> lock(g_fp8_mu[dev]);
+    const uintptr_t key = reinterpret_cast<uintptr_t>(st);
+    Fp8StreamCtx* found = nullptr;
+    for (int i = 0; i < kMaxStreams; ++i) {
+        if (g_fp8_ctx[dev][i].used && g_fp8_ctx[dev][i].stream_key == key) {
+            found = &g_fp8_ctx[dev][i];
+            break;
+        }
+    }
+    if (found == nullptr) {
+        for (int i = 0; i < kMaxStreams; ++i) {
+            if (!g_fp8_ctx[dev][i].used) {
+                found = &g_fp8_ctx[dev][i];
+                found->used = true;
+                found->stream_key = key;
+                break;
+            }
+        }
+        if (found == nullptr) {
+            found = &g_fp8_ctx[dev][0];
+            cublasSetStream(found->handle, st);
+        }
+    }
+    Fp8StreamCtx& ctx = *found;
+    if (ctx.handle == nullptr) {
+        const cublasStatus_t cs = cublasCreate(&ctx.handle);
+        if (cs != CUBLAS_STATUS_SUCCESS) {
+            basalt::log::error("basalt", "fp8 gemm: cublasCreate: status %d", (int) cs);
+            std::exit(1);
+        }
+        cublasSetStream(ctx.handle, st);
+    }
+    fp8_buf(st, ctx.xbuf, ctx.xbytes, xneed);
+    fp8_buf(st, ctx.wbuf, ctx.wbytes, wneed);
+    if (ctx.prod == nullptr || ctx.pbytes < pneed) {
+        if (ctx.prod) {
+            cudaStreamSynchronize(st);
+            cudaFree(ctx.prod);
+        }
+        if (cudaMalloc(reinterpret_cast<void**>(&ctx.prod), pneed) != cudaSuccess) {
+            basalt::log::error("basalt", "fp8 gemm: prod allocation failed (%zu bytes)", pneed);
+            std::exit(1);
+        }
+        ctx.pbytes = pneed;
+    }
+    return ctx;
 }
 
 // IEEE E4M3FN: sign(1) exp(4, bias 7) mant(3); exp field 15 with mant 7 is the only NaN and
@@ -179,27 +224,14 @@ void fp8_product(const Fp8A8Gemm& g, void* out, int mode, const float* beta, con
     if (dev < 0 || dev >= kMaxDev) dev = 0;
     const size_t xn = (size_t) g.tokens * g.k, wn = (size_t) g.rows * g.k;
     const size_t pn = (size_t) g.tokens * g.rows;
-    std::uint16_t *xb = nullptr, *wb = nullptr;
-    float* prod;
-    {
-        std::lock_guard<std::mutex> lock(g_fp8_mu[dev]);
-        // Pass the persistent global caches (not uninitialized locals), then publish them.
-        fp8_buf(dev, g_fp8_xbuf[dev], g_fp8_xbytes[dev], xn * sizeof(std::uint16_t));
-        fp8_buf(dev, g_fp8_wbuf[dev], g_fp8_wbytes[dev], wn * sizeof(std::uint16_t));
-        xb = g_fp8_xbuf[dev];
-        wb = g_fp8_wbuf[dev];
-        if (g_fp8_prod[dev] == nullptr || g_fp8_pbytes[dev] < pn * sizeof(float)) {
-            if (g_fp8_prod[dev]) cudaFree(g_fp8_prod[dev]);
-            cudaMalloc(reinterpret_cast<void**>(&g_fp8_prod[dev]), pn * sizeof(float));
-            g_fp8_pbytes[dev] = pn * sizeof(float);
-        }
-        prod = g_fp8_prod[dev];
-    }
+    Fp8StreamCtx& ctx = fp8_ctx_for(dev, st, xn * sizeof(std::uint16_t), wn * sizeof(std::uint16_t), pn * sizeof(float));
+    std::uint16_t *xb = ctx.xbuf, *wb = ctx.wbuf;
+    float* prod = ctx.prod;
     const int block = 256;
     fp8_decode_kernel<<<(unsigned) ((xn + block - 1) / block), block, 0, st>>>(g.x, xb, xn);
     fp8_decode_kernel<<<(unsigned) ((wn + block - 1) / block), block, 0, st>>>(g.w, wb, wn);
     const float alpha = 1.0f, zero = 0.0f;
-    const cublasStatus_t cs = cublasGemmEx(fp8_handle(dev, st), CUBLAS_OP_T, CUBLAS_OP_N, g.rows, g.tokens, g.k,
+    const cublasStatus_t cs = cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, g.rows, g.tokens, g.k,
                                            &alpha, wb, CUDA_R_16BF, g.k, xb, CUDA_R_16BF, g.k, &zero, prod,
                                            CUDA_R_32F, g.rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     if (cs != CUBLAS_STATUS_SUCCESS) {

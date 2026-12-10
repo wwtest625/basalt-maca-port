@@ -837,36 +837,63 @@ Plan plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64
 #ifdef USE_MACA
 namespace {
 constexpr int kMaxDev = 16;
+constexpr int kMaxStreams = 64;
+struct I8StreamCtx {
+    uintptr_t stream_key = 0;
+    bool used = false;
+    cublasHandle_t handle = nullptr;
+    int8_t* scratch = nullptr;
+    size_t scratch_bytes = 0;
+};
 std::mutex g_i8_mu[kMaxDev];
-cublasHandle_t g_i8_handle[kMaxDev] = {};
-int8_t* g_i8_scratch[kMaxDev] = {};
-size_t g_i8_scratch_bytes[kMaxDev] = {};
+I8StreamCtx g_i8_ctx[kMaxDev][kMaxStreams] = {};
 
-cublasHandle_t i8_handle(int dev, cudaStream_t st) {
+I8StreamCtx& i8_ctx_for(int dev, cudaStream_t st, size_t need_i32) {
     std::lock_guard<std::mutex> lock(g_i8_mu[dev]);
-    if (g_i8_handle[dev] == nullptr) {
-        const cublasStatus_t cs = cublasCreate(&g_i8_handle[dev]);
+    const uintptr_t key = reinterpret_cast<uintptr_t>(st);
+    I8StreamCtx* found = nullptr;
+    for (int i = 0; i < kMaxStreams; ++i) {
+        if (g_i8_ctx[dev][i].used && g_i8_ctx[dev][i].stream_key == key) {
+            found = &g_i8_ctx[dev][i];
+            break;
+        }
+    }
+    if (found == nullptr) {
+        for (int i = 0; i < kMaxStreams; ++i) {
+            if (!g_i8_ctx[dev][i].used) {
+                found = &g_i8_ctx[dev][i];
+                found->used = true;
+                found->stream_key = key;
+                break;
+            }
+        }
+        if (found == nullptr) {
+            found = &g_i8_ctx[dev][0];
+            cublasSetStream(found->handle, st);
+        }
+    }
+    I8StreamCtx& ctx = *found;
+    if (ctx.handle == nullptr) {
+        const cublasStatus_t cs = cublasCreate(&ctx.handle);
         if (cs != CUBLAS_STATUS_SUCCESS) {
             basalt::log::error("basalt", "i8 gemm: cublasCreate: status %d", (int) cs);
             std::exit(1);
         }
+        cublasSetStream(ctx.handle, st);
     }
-    cublasSetStream(g_i8_handle[dev], st);
-    return g_i8_handle[dev];
-}
-
-int* i8_tmp(int dev, size_t need_i32) {
-    std::lock_guard<std::mutex> lock(g_i8_mu[dev]);
     const size_t bytes = need_i32 * sizeof(int);
-    if (g_i8_scratch[dev] == nullptr || g_i8_scratch_bytes[dev] < bytes) {
-        if (g_i8_scratch[dev]) cudaFree(g_i8_scratch[dev]);
-        if (cudaMalloc(reinterpret_cast<void**>(&g_i8_scratch[dev]), bytes) != cudaSuccess) {
+    if (bytes > 0 && (ctx.scratch == nullptr || ctx.scratch_bytes < bytes)) {
+        if (ctx.scratch) {
+            cudaStreamSynchronize(st);
+            cudaFree(ctx.scratch);
+        }
+        if (cudaMalloc(reinterpret_cast<void**>(&ctx.scratch), bytes) != cudaSuccess) {
             basalt::log::error("basalt", "i8 gemm: scratch allocation failed (%zu bytes)", bytes);
             std::exit(1);
         }
-        g_i8_scratch_bytes[dev] = bytes;
+        ctx.scratch_bytes = bytes;
     }
-    return reinterpret_cast<int*>(g_i8_scratch[dev]);
+    return ctx;
 }
 
 // dst[t * ld + r] = (float) sum[t * rows + r] * sa[t] * sw[r], exactly in the order the contract fixes.
@@ -940,8 +967,8 @@ void i8_maca_segmented(const Segment* seg, int nseg, int64_t w_cols, const void*
     for (int i = 0; i < nseg; ++i) {
         const Segment& sg = seg[i];
         const int rows = (int) sg.rows;
-        if (rows <= 0 || sg.rows % 128 != 0) {
-            basalt::log::error("basalt", "i8 gemm: weight rows %lld (must be a multiple of 128)", (long long) sg.rows);
+        if (rows <= 0) {
+            basalt::log::error("basalt", "i8 gemm: weight rows %lld (must be > 0)", (long long) sg.rows);
             std::exit(1);
         }
         const float* w_scale = sg.scales ? sg.scales : plane_scales(const_cast<void*>(sg.w), sg.rows, w_cols);
@@ -957,9 +984,10 @@ void i8_maca_segmented(const Segment* seg, int nseg, int64_t w_cols, const void*
         }
 
         // W^T[N,T] = A^T[K,T] * W[K,N]: no row map, exact int32 product from mcBLAS then a scaled epilogue.
-        int* tmp = i8_tmp(dev, (size_t) rows * (size_t) tokens);
+        I8StreamCtx& ctx = i8_ctx_for(dev, st, (size_t) rows * (size_t) tokens);
+        int* tmp = reinterpret_cast<int*>(ctx.scratch);
         const int alpha = 1, beta = 0;
-        const cublasStatus_t cs = cublasGemmEx(i8_handle(dev, st), CUBLAS_OP_T, CUBLAS_OP_N, rows, (int) tokens,
+        const cublasStatus_t cs = cublasGemmEx(ctx.handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, (int) tokens,
                                                (int) w_cols, &alpha, sg.w, CUDA_R_8I, (int) w_cols, act, CUDA_R_8I,
                                                (int) w_cols, &beta, tmp, CUDA_R_32I, rows, CUBLAS_COMPUTE_32I,
                                                CUBLAS_GEMM_DEFAULT);

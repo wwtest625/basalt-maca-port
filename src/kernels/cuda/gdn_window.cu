@@ -915,12 +915,17 @@ size_t g_gdn_scratch_floats = 0;
 float* gdn_split_scratch(size_t need) {
     std::lock_guard<std::mutex> lock(g_gdn_scratch_mu);
     if (g_gdn_scratch == nullptr || g_gdn_scratch_floats < need) {
+        const size_t alloc = std::max<size_t>(need, (size_t) 32 * 64 * S);
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
         if (g_gdn_scratch) cudaFree(g_gdn_scratch);
-        if (cudaMalloc(reinterpret_cast<void**>(&g_gdn_scratch), need * sizeof(float)) != cudaSuccess) {
-            basalt::log::error("basalt", "dec_gdn_rec: split scratch allocation failed");
+        const cudaError_t err = cudaMalloc(reinterpret_cast<void**>(&g_gdn_scratch), alloc * sizeof(float));
+        if (swapped) cudaThreadExchangeStreamCaptureMode(&mode);
+        if (err != cudaSuccess) {
+            basalt::log::error("basalt", "dec_gdn_rec: split scratch allocation failed (%s)", cudaGetErrorString(err));
             std::exit(1);
         }
-        g_gdn_scratch_floats = need;
+        g_gdn_scratch_floats = alloc;
     }
     return g_gdn_scratch;
 }

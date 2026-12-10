@@ -7,22 +7,94 @@
 // CUDA implementation is preserved verbatim in the #else branch below.
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "hc_fp8_mix_internal.hpp"
+#include "basalt/log.hpp"
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 
 namespace basalt::kernels {
 namespace {
-std::mutex g_stub_mu;
-std::unordered_map<const void*, int> g_stub_copies;
+struct HcFp8Entry {
+    const std::uint8_t* codes;
+    const std::uint16_t* scales;
+};
+std::mutex g_fp8_mu;
+std::unordered_map<const void*, HcFp8Entry> g_fp8_entries;
+std::unordered_map<const void*, std::uint16_t*> g_fp8_bf16_cache;
+
+__device__ __forceinline__ float e4m3fn_to_f32(std::uint8_t b) {
+    const std::uint32_t s = (b >> 7) & 1u;
+    const std::uint32_t e = (b >> 3) & 0xfu;
+    const std::uint32_t m = b & 0x7u;
+    float v;
+    if (e == 0) {
+        v = ldexpf((float) m, -9);
+    } else if (e == 15 && m == 7) {
+        v = 0.0f;
+    } else {
+        v = ldexpf(1.0f + (float) m * 0.125f, (int) e - 7);
+    }
+    return s ? -v : v;
+}
+
+__global__ void hc_fp8_to_bf16_kernel(const std::uint8_t* __restrict__ codes,
+                                      const std::uint16_t* __restrict__ scales,
+                                      std::uint16_t* __restrict__ out,
+                                      int rows, int cols) {
+    const std::size_t idx = (std::size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const std::size_t total = (std::size_t) rows * (std::size_t) cols;
+    if (idx >= total) return;
+    const int r = (int) (idx / (std::size_t) cols);
+    const float sc = __uint_as_float((std::uint32_t) scales[r] << 16);
+    const float v = e4m3fn_to_f32(codes[idx]) * sc;
+    out[idx] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+}
 }  // namespace
 
-void hc_fp8_mix_register(const void*, const std::uint8_t*, const std::uint16_t*) {
-    // TODO(MACA-ACCURACY): no FP8-MIX read on MACA; never register a copy so has() stays false
-    // and callers take the exact non-fused GR path.
+void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
+    if (!w || !codes || !scales) return;
+    std::lock_guard<std::mutex> lock(g_fp8_mu);
+    g_fp8_entries[w] = HcFp8Entry{codes, scales};
 }
 bool hc_fp8_mix_has(const void*) { return false; }
 bool hc_fp8_mix_read(const HcFusedArgs&, void*) { return false; }
+
+const std::uint16_t* hc_fp8_as_bf16(const std::uint16_t* w, int rows, int cols, void*) {
+    if (!w || rows <= 0 || cols <= 0) return w;
+    std::lock_guard<std::mutex> lock(g_fp8_mu);
+    const auto it_cached = g_fp8_bf16_cache.find(w);
+    if (it_cached != g_fp8_bf16_cache.end()) return it_cached->second;
+    const auto it = g_fp8_entries.find(w);
+    if (it == g_fp8_entries.end()) return w;
+
+    const std::size_t total = (std::size_t) rows * (std::size_t) cols;
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
+    std::uint16_t* dst = nullptr;
+    cudaError_t err = cudaMalloc(reinterpret_cast<void**>(&dst), total * sizeof(std::uint16_t));
+    if (err == cudaSuccess) {
+        cudaStream_t aux = nullptr;
+        err = cudaStreamCreateWithFlags(&aux, cudaStreamNonBlocking);
+        if (err == cudaSuccess) {
+            const int block = 256;
+            const unsigned grid = (unsigned) ((total + block - 1) / block);
+            hc_fp8_to_bf16_kernel<<<grid, block, 0, aux>>>(it->second.codes, it->second.scales, dst, rows, cols);
+            err = cudaStreamSynchronize(aux);
+            cudaStreamDestroy(aux);
+        }
+    }
+    if (swapped) cudaThreadExchangeStreamCaptureMode(&mode);
+    if (err != cudaSuccess || dst == nullptr) {
+        basalt::log::error("basalt", "hc_fp8_as_bf16: dequant failed (%s)", cudaGetErrorString(err));
+        std::exit(1);
+    }
+    g_fp8_bf16_cache[w] = dst;
+    return dst;
+}
 
 namespace hc_fp8_mix_internal {
 bool read_on(const HcFusedArgs&, Route, void*) { return false; }

@@ -1,6 +1,9 @@
 // fused_gr_body.inc - the code of fused_gr.cu, included once per shape: Q4_NS names the namespace of the copy and Q4_SHAPE the
 // shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
 #include "basalt/maca/maca_compat.cuh"
+#ifdef USE_MACA
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#endif
 namespace Q4_NS {
 namespace {
 
@@ -638,8 +641,19 @@ int down_chunk(bool staged, int* tile_out) {
 
 // The multi read as `variant` (kHcPlain, kHcSplit or kHcStaged): the norm, the down projection in launches of as
 // many tokens as fit the card, the up projection; the profile's stamps after the norm and after the down projection.
-void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
+void launch_multi(const GrMulti& m_in, int variant, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
+    GrMulti m = m_in;
     const int n_tok = m.T;
+#ifdef USE_MACA
+    if (n_tok > 0) {
+        const uint16_t* wd = basalt::kernels::hc_fp8_as_bf16(m.a[0].w_down, LR, D, (void*) st);
+        const uint16_t* wu = basalt::kernels::hc_fp8_as_bf16(m.a[0].w_up, D, LR, (void*) st);
+        for (int k = 0; k < n_tok; ++k) {
+            m.a[k].w_down = wd;
+            m.a[k].w_up = wu;
+        }
+    }
+#endif
     if (variant >= kHcSplit) launch_pdl(gr_norm_split_kernel, dim3((unsigned) n_tok, HC), dim3(THREADS), 0, st, m);
     else launch_pdl(gr_norm_multi_kernel, dim3((unsigned) n_tok), dim3(THREADS), 0, st, m);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
@@ -728,8 +742,13 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
     }
     if (hc8_gr_read_multi(&a, 1, N, HC, stream)) return;
     cudaStream_t st = (cudaStream_t) stream;
-    gr_down_kernel<<<DOWN_BLOCKS + 1, THREADS, 0, st>>>(a);
-    gr_up_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(a);
+    FusedGrArgs al = a;
+#ifdef USE_MACA
+    al.w_down = basalt::kernels::hc_fp8_as_bf16(al.w_down, LR, D, stream);
+    al.w_up = basalt::kernels::hc_fp8_as_bf16(al.w_up, D, LR, stream);
+#endif
+    gr_down_kernel<<<DOWN_BLOCKS + 1, THREADS, 0, st>>>(al);
+    gr_up_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(al);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "fused_gr_read: %s", cudaGetErrorString(e));

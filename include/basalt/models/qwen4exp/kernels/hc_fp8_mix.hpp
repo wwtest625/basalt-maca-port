@@ -19,5 +19,10 @@ void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::ui
 bool hc_fp8_mix_has(const void* w);
 /// Enqueue the read (a.T up to 512, a.n_embd 2048) on `stream`; false when w_down or w_up has no copy.
 bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream);
+#ifdef USE_MACA
+/// If `w` is a registered FP8 hyper-connection weight, lazily dequantize it once to BF16 [rows][cols] on GPU and return it;
+/// otherwise return `w` unchanged.
+const std::uint16_t* hc_fp8_as_bf16(const std::uint16_t* w, int rows, int cols, void* stream);
+#endif
 
 }  // namespace basalt::kernels

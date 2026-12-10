@@ -20,6 +20,16 @@ add_compile_definitions(USE_MACA=1 BASALT_MACA=1)
 set(CMAKE_CUDA_STANDARD 17 CACHE STRING "CUDA C++ standard for cu-bridge" FORCE)
 set(CMAKE_CUDA_STANDARD_REQUIRED OFF CACHE BOOL "" FORCE)
 
+# Device architecture(s) to compile for. cu-bridge passes --offload-arch=<arch>
+# straight through to mxcc; without an explicit arch a CPU-only build host
+# falls back to the default xcore1000, which lacks xcore1500 device code.
+set(BASALT_MACA_ARCH "xcore1500" CACHE STRING
+    "MetaX device architectures (semicolon-separated) for --offload-arch")
+mark_as_advanced(BASALT_MACA_ARCH)
+foreach(_maca_arch IN LISTS BASALT_MACA_ARCH)
+  string(APPEND CMAKE_CUDA_FLAGS " --offload-arch=${_maca_arch}")
+endforeach()
+
 # Compiler flags aligned with MetaX vLLM-metax (cu-bridge / mxgpu_llvm)
 string(APPEND CMAKE_CUDA_FLAGS " --expt-relaxed-constexpr -mllvm -metaxgpu-GridDim-UseLdu")
 

@@ -154,6 +154,18 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     cudaError_t le = cudaSuccess;
 #ifdef USE_MACA
     if (!maca_graph_enabled()) {
+        // In Eager mode, record_window launches all layers from the CPU and may synchronize
+        // (e.g. lazy weight dequant); gather PLE rows and signal ar_handoff before launching
+        // so layer 1 never spins waiting for the host during record_window.
+        if (ple_defer_n_ > 0) {
+            const size_t n = ple_defer_n_;
+            ple_defer_n_ = 0;
+            if (!ss_->ple.table->gather_batch(ple_defer_keys_.data(), n, h_ple_, err)) {
+                if (dm) { release_gpu_waits(5000); (void) peer_released(); }
+                return false;
+            }
+        }
+        if (ar_on()) ar_handoff();
         std::string rerr;
         batch_rec_ = true;
         const bool ok = record_window(R, cs_, rerr);

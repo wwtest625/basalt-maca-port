@@ -3198,7 +3198,13 @@ int d_qk(int t) {
 bool g_old_kernels = false;
 // native_expert_grouped's launches before the group stride and the fused SwiGLU (native_grouped_set_v1; tests): also
 // the warp-a-row down kernel instead of native_down_sub8_kernel (the same bits)
+#ifdef USE_MACA
+// On MACA, native_down_sub8_kernel / fused PDL swiglu produces intermittent NaN/explosion in
+// 32-row blocks; g_grouped_v1=true selects the bitwise-identical standard grouped path.
+bool g_grouped_v1 = true;
+#else
 bool g_grouped_v1 = false;
+#endif
 // 64-bit i-quant codebook tables staged into shared memory
 constexpr bool g_stage_grid = true;
 // five or six columns in one pass of six rather than of eight (the same bits)

@@ -629,23 +629,53 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
 // per-block INT8 GEMM (int32 accumulate) followed by an FP32 epilogue that applies
 // a_scale[kb][t] * w_scale[kb][r] in K order.  No scalar MMA / ldmatrix / TMA fallback is used.
 namespace {
-constexpr int kQ8MaxDev = 16;
-std::mutex g_q8_mu[kQ8MaxDev];
-cublasHandle_t g_q8_h[kQ8MaxDev] = {};
-int* g_q8_sum[kQ8MaxDev] = {};
-size_t g_q8_sum_n[kQ8MaxDev] = {};
+constexpr int kQ8MaxSlots = 64;
+struct Q8MacaCtx {
+    int dev = -1;
+    cudaStream_t st = nullptr;
+    cublasHandle_t h = nullptr;
+    int* sum = nullptr;
+    size_t sum_n = 0;
+};
+std::mutex g_q8_mu;
+Q8MacaCtx g_q8_ctx[kQ8MaxSlots];
+int g_q8_n = 0;
 
-cublasHandle_t q8_maca_handle(int dev, cudaStream_t st) {
-    std::lock_guard<std::mutex> lock(g_q8_mu[dev]);
-    if (g_q8_h[dev] == nullptr) {
-        const cublasStatus_t cs = cublasCreate(&g_q8_h[dev]);
+Q8MacaCtx& q8_maca_ctx(int dev, cudaStream_t st, size_t need) {
+    std::lock_guard<std::mutex> lock(g_q8_mu);
+    Q8MacaCtx* found = nullptr;
+    for (int i = 0; i < g_q8_n; ++i) {
+        if (g_q8_ctx[i].dev == dev && g_q8_ctx[i].st == st) {
+            found = &g_q8_ctx[i];
+            break;
+        }
+    }
+    if (!found) {
+        if (g_q8_n >= kQ8MaxSlots) {
+            basalt::log::error("basalt", "prefill q8: too many (device, stream) contexts");
+            std::exit(1);
+        }
+        found = &g_q8_ctx[g_q8_n++];
+        found->dev = dev;
+        found->st = st;
+        const cublasStatus_t cs = cublasCreate(&found->h);
         if (cs != CUBLAS_STATUS_SUCCESS) {
             basalt::log::error("basalt", "prefill q8: cublasCreate: %d", (int) cs);
             std::exit(1);
         }
+        cublasSetStream(found->h, st);
+    } else {
+        cublasSetStream(found->h, st);
     }
-    cublasSetStream(g_q8_h[dev], st);
-    return g_q8_h[dev];
+    if (found->sum == nullptr || found->sum_n < need) {
+        if (found->sum) cudaFree(found->sum);
+        if (cudaMalloc(reinterpret_cast<void**>(&found->sum), need * sizeof(int)) != cudaSuccess) {
+            basalt::log::error("basalt", "prefill q8: scratch allocation failed (%zu ints)", need);
+            std::exit(1);
+        }
+        found->sum_n = need;
+    }
+    return *found;
 }
 
 // sums[kb * tokens * wrows + t * wrows + r] -> dst[t * ld + r], scaled per (kb, t, r).
@@ -678,7 +708,6 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const cudaStream_t st = (cudaStream_t) stream;
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev < 0 || dev >= kQ8MaxDev) dev = 0;
     const int nb = (int) (w_cols >> 5);
     const int as_ld = (int) act_scale_ld(rows);
     const float* a_scale = act_scales(const_cast<void*>(act), rows, w_cols);
@@ -691,25 +720,15 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         }
         const int ws_ld = (int) scale_plane_ld(s.rows);
         const size_t total = (size_t) rows * (size_t) s.rows;
-        {
-            std::lock_guard<std::mutex> lock(g_q8_mu[dev]);
-            const size_t need = (size_t) nb * total;
-            if (g_q8_sum[dev] == nullptr || g_q8_sum_n[dev] < need) {
-                if (g_q8_sum[dev]) cudaFree(g_q8_sum[dev]);
-                if (cudaMalloc(reinterpret_cast<void**>(&g_q8_sum[dev]), need * sizeof(int)) != cudaSuccess) {
-                    basalt::log::error("basalt", "prefill q8: scratch allocation failed (%zu ints)", need);
-                    std::exit(1);
-                }
-                g_q8_sum_n[dev] = need;
-            }
-        }
+        const size_t need = (size_t) nb * total;
+        Q8MacaCtx& ctx = q8_maca_ctx(dev, st, need);
         const int alpha = 1, beta = 0;
         for (int kb = 0; kb < nb; ++kb) {
             const cublasStatus_t cs =
-                cublasGemmEx(q8_maca_handle(dev, st), CUBLAS_OP_T, CUBLAS_OP_N, (int) s.rows, (int) rows, 32,
+                cublasGemmEx(ctx.h, CUBLAS_OP_T, CUBLAS_OP_N, (int) s.rows, (int) rows, 32,
                              &alpha, s.w + (int64_t) kb * 32, CUDA_R_8I, (int) w_cols,
                              codes + (int64_t) kb * 32, CUDA_R_8I, (int) w_cols, &beta,
-                             g_q8_sum[dev] + (int64_t) kb * total, CUDA_R_32I, (int) s.rows,
+                             ctx.sum + (int64_t) kb * total, CUDA_R_32I, (int) s.rows,
                              CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
             if (cs != CUBLAS_STATUS_SUCCESS) {
                 basalt::log::error("basalt", "prefill q8: cublasGemmEx: %d", (int) cs);
@@ -717,7 +736,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
             }
         }
         q8_maca_epilogue<<<(unsigned) ((total + 255) / 256), 256, 0, st>>>(
-            g_q8_sum[dev], a_scale, reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, (int) rows,
+            ctx.sum, a_scale, reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, (int) rows,
             (int) s.rows, nb, as_ld, ws_ld, (int) epi);
     }
     return;

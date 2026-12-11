@@ -611,26 +611,19 @@ void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld)
 // Real mcBLAS FP8 product: E4M3 codes are decoded to BF16, cublasGemmEx accumulates in FP32,
 // and an exact epilogue applies the FP32 row scale and the per-matrix FP32 weight scale.
 namespace {
-constexpr int kFp8MaxDev = 16;
-std::mutex g_fp8_mu[kFp8MaxDev];
-cublasHandle_t g_fp8_h[kFp8MaxDev] = {};
-uint16_t* g_fp8_xb[kFp8MaxDev] = {};
-uint16_t* g_fp8_wb[kFp8MaxDev] = {};
-float* g_fp8_prod[kFp8MaxDev] = {};
-size_t g_fp8_xn[kFp8MaxDev] = {}, g_fp8_wn[kFp8MaxDev] = {}, g_fp8_pn[kFp8MaxDev] = {};
-
-cublasHandle_t fp8_maca_handle(int dev, cudaStream_t st) {
-    std::lock_guard<std::mutex> lock(g_fp8_mu[dev]);
-    if (g_fp8_h[dev] == nullptr) {
-        const cublasStatus_t cs = cublasCreate(&g_fp8_h[dev]);
-        if (cs != CUBLAS_STATUS_SUCCESS) {
-            basalt::log::error("basalt", "prefill fp8: cublasCreate: %d", (int) cs);
-            std::exit(1);
-        }
-    }
-    cublasSetStream(g_fp8_h[dev], st);
-    return g_fp8_h[dev];
-}
+constexpr int kFp8MaxSlots = 64;
+struct Fp8MacaCtx {
+    int dev = -1;
+    cudaStream_t st = nullptr;
+    cublasHandle_t h = nullptr;
+    uint16_t* xb = nullptr;
+    uint16_t* wb = nullptr;
+    float* prod = nullptr;
+    size_t xn = 0, wn = 0, pn = 0;
+};
+std::mutex g_fp8_mu;
+Fp8MacaCtx g_fp8_ctx[kFp8MaxSlots];
+int g_fp8_n = 0;
 
 template <typename T>
 void fp8_maca_buf(T*& p, size_t& have, size_t need) {
@@ -641,6 +634,30 @@ void fp8_maca_buf(T*& p, size_t& have, size_t need) {
         std::exit(1);
     }
     have = need;
+}
+
+Fp8MacaCtx& fp8_maca_ctx(int dev, cudaStream_t st) {
+    std::lock_guard<std::mutex> lock(g_fp8_mu);
+    for (int i = 0; i < g_fp8_n; ++i) {
+        if (g_fp8_ctx[i].dev == dev && g_fp8_ctx[i].st == st) {
+            cublasSetStream(g_fp8_ctx[i].h, st);
+            return g_fp8_ctx[i];
+        }
+    }
+    if (g_fp8_n >= kFp8MaxSlots) {
+        basalt::log::error("basalt", "prefill fp8: too many (device, stream) contexts");
+        std::exit(1);
+    }
+    Fp8MacaCtx& ctx = g_fp8_ctx[g_fp8_n++];
+    ctx.dev = dev;
+    ctx.st = st;
+    const cublasStatus_t cs = cublasCreate(&ctx.h);
+    if (cs != CUBLAS_STATUS_SUCCESS) {
+        basalt::log::error("basalt", "prefill fp8: cublasCreate: %d", (int) cs);
+        std::exit(1);
+    }
+    cublasSetStream(ctx.h, st);
+    return ctx;
 }
 
 // Exact E4M3FN -> BF16 conversion (the same formula verified over all 254 codes in Batch 1).
@@ -693,15 +710,12 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const cudaStream_t st = (cudaStream_t) stream;
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev < 0 || dev >= kFp8MaxDev) dev = 0;
     const float* a_scale = act_scales(const_cast<void*>(act), rows, w_cols);
     const size_t xn = (size_t) rows * (size_t) w_cols;
-    {
-        std::lock_guard<std::mutex> lock(g_fp8_mu[dev]);
-        fp8_maca_buf(g_fp8_xb[dev], g_fp8_xn[dev], xn * sizeof(uint16_t));
-    }
+    Fp8MacaCtx& ctx = fp8_maca_ctx(dev, st);
+    fp8_maca_buf(ctx.xb, ctx.xn, xn * sizeof(uint16_t));
     fp8_decode_bf16<<<(unsigned) ((xn + 255) / 256), 256, 0, st>>>(
-        static_cast<const uint8_t*>(act), g_fp8_xb[dev], xn);
+        static_cast<const uint8_t*>(act), ctx.xb, xn);
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
         if (s.rows <= 0 || s.rows % 128 != 0) {
@@ -710,24 +724,21 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         }
         const size_t wn = (size_t) s.rows * (size_t) w_cols;
         const size_t pn = (size_t) rows * (size_t) s.rows;
-        {
-            std::lock_guard<std::mutex> lock(g_fp8_mu[dev]);
-            fp8_maca_buf(g_fp8_wb[dev], g_fp8_wn[dev], wn * sizeof(uint16_t));
-            fp8_maca_buf(g_fp8_prod[dev], g_fp8_pn[dev], pn * sizeof(float));
-        }
-        fp8_decode_bf16<<<(unsigned) ((wn + 255) / 256), 256, 0, st>>>(s.w, g_fp8_wb[dev], wn);
+        fp8_maca_buf(ctx.wb, ctx.wn, wn * sizeof(uint16_t));
+        fp8_maca_buf(ctx.prod, ctx.pn, pn * sizeof(float));
+        fp8_decode_bf16<<<(unsigned) ((wn + 255) / 256), 256, 0, st>>>(s.w, ctx.wb, wn);
         const float alpha = 1.0f, beta = 0.0f;
-        const cublasStatus_t cs = cublasGemmEx(fp8_maca_handle(dev, st), CUBLAS_OP_T, CUBLAS_OP_N, (int) s.rows,
-                                               (int) rows, (int) w_cols, &alpha, g_fp8_wb[dev], CUDA_R_16BF,
-                                               (int) w_cols, g_fp8_xb[dev], CUDA_R_16BF, (int) w_cols, &beta,
-                                               g_fp8_prod[dev], CUDA_R_32F, (int) s.rows, CUBLAS_COMPUTE_32F,
+        const cublasStatus_t cs = cublasGemmEx(ctx.h, CUBLAS_OP_T, CUBLAS_OP_N, (int) s.rows,
+                                               (int) rows, (int) w_cols, &alpha, ctx.wb, CUDA_R_16BF,
+                                               (int) w_cols, ctx.xb, CUDA_R_16BF, (int) w_cols, &beta,
+                                               ctx.prod, CUDA_R_32F, (int) s.rows, CUBLAS_COMPUTE_32F,
                                                CUBLAS_GEMM_DEFAULT);
         if (cs != CUBLAS_STATUS_SUCCESS) {
             basalt::log::error("basalt", "prefill fp8: cublasGemmEx: %d", (int) cs);
             std::exit(1);
         }
         fp8_maca_epilogue<<<(unsigned) ((pn + 255) / 256), 256, 0, st>>>(
-            g_fp8_prod[dev], a_scale, s.w_scale, s.dst, s.ld_dst, (int) s.rows, (int) rows, (int) epi);
+            ctx.prod, a_scale, s.w_scale, s.dst, s.ld_dst, (int) s.rows, (int) rows, (int) epi);
     }
 }
 

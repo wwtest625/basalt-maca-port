@@ -171,8 +171,23 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     cudaError_t le = cudaSuccess;
+    bool eager_ple_done = false;
 #ifdef USE_MACA
     if (!maca_graph_enabled()) {
+        // In Eager mode, gather PLE rows and raise ar_handoff before record_window so layer 1
+        // does not spin on the GPU while the CPU is still launching layers or syncing.
+        if (ar_on()) {
+            if (do_ple) {
+                const Clock::time_point tp = Clock::now();
+                if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                    if (tail) { release_gpu_waits(5000); (void) peer_released(); }
+                    return false;
+                }
+                ms_host += ms_since(tp);
+            }
+            ar_handoff();
+            eager_ple_done = true;
+        }
         std::string rerr;
         const bool ok = record_window(T, cs_, rerr);
         if (!ok) {
@@ -233,16 +248,18 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.early_sample = early_sample;
     fl_.probe = probe;
     if (ar_on()) {
-        if (do_ple) {
-            const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
-                release_gpu_waits(5000);
-                (void) peer_released();
-                return false;
+        if (!eager_ple_done) {
+            if (do_ple) {
+                const Clock::time_point tp = Clock::now();
+                if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                    release_gpu_waits(5000);
+                    (void) peer_released();
+                    return false;
+                }
+                ms_host += ms_since(tp);
             }
-            ms_host += ms_since(tp);
+            ar_handoff();
         }
-        ar_handoff();
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
     const bool ple_early = (ple_side_[ar_off_ ? 1 : 0] || lb_ == 1) && do_ple;

@@ -1196,6 +1196,13 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
                                   const int* query, int nq, float* qprob) {
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     const bool mine = lane < k;
+#ifdef USE_MACA
+    // On MACA 64-thread wavefronts, logical sub-warps 0 and 1 share one physical wavefront and
+    // execute divergent `if (warp == 1)` branches serially; a barrier inside `if (warp == 1)`
+    // cannot hand off to warp 0 and causes warp 1 to read uninitialized `ts.nk`. Run the tail
+    // sequentially on logical warp 0 with identical arithmetic.
+    if (warp != 0) return;
+#else
     if (warp == 1) {
         tail_pair_sync();                    // warp 0's list stage
         const int nk = ts.nk;
@@ -1209,6 +1216,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
         tail_pair_sync();
         return;
     }
+#endif
     int n_keep = tail_list_filters(ts.x, ts.id, k, k, p, ts.e1);
     if (p.top_p < 1.0f) {
         float mx = ts.x[0];
@@ -1241,8 +1249,19 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
     if (p.top_ids != nullptr)
         for (int i = lane; i < p.n_top; i += 32) p.top_ids[(size_t) t * p.n_top + i] = i < n_keep ? ts.id[i] : -1;
     ts.nk = n_keep;
+#ifdef USE_MACA
+    if (n_keep > 0) {
+        float mx = ts.x[0];
+        for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, ts.x[i]);
+        if (lane < n_keep) ts.e2[lane] = exp((double) ts.x[lane] - (double) mx);
+        __syncwarp();
+        if (lane == 0) ordered_scan(ts.e2, n_keep, [&](int i, double acc) { ts.pre2[i] = acc; return false; });
+    }
+    __syncwarp();
+#else
     tail_pair_sync();                        // release warp 1: it computes e2/pre2 over the transformed survivors
     tail_pair_sync();                        // and re-joins us when they are written (both warps arrive twice)
+#endif
     const double sum2 = n_keep > 0 ? ts.pre2[n_keep - 1] : 0.0;
     if (lane < n_keep) ts.e2[lane] = ts.e2[lane] / sum2;
     __syncwarp();

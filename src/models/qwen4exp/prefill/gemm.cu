@@ -264,7 +264,9 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
     Pinned& p = g_pinned[std::make_tuple(type, N, K, ldy)];
     if (p.tried) return p;
+#ifdef USE_MACA
     kernels::RelaxedCapture relaxed;   // the first call may arrive inside a graph capture
+#endif
     p.tried = true;
     int cur = 0;
     cudaGetDevice(&cur);
@@ -332,7 +334,9 @@ std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t> pinned_layouts(Pinned&
                                                                         int64_t ldy) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
     if (const auto it = p.bc.find(T); it != p.bc.end()) return it->second;
+#ifdef USE_MACA
     kernels::RelaxedCapture relaxed;   // the first call may arrive inside a graph capture
+#endif
     cublasLtMatrixLayout_t b = nullptr, c = nullptr;
     if (cublasLtMatrixLayoutCreate(&b, (cudaDataType_t) type, (uint64_t) K, (uint64_t) T, K) != CUBLAS_STATUS_SUCCESS ||
         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) T, ldy) != CUBLAS_STATUS_SUCCESS) {

@@ -48,6 +48,10 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // the hc matrices: the pack's FP8 rows (hc_fp8, read by the drafter's own FP8 read), else BF16
     const uint16_t* w_dn = mtp.tensor_hc("attn_hyper_connection.input_mix_weight_down.weight");
     const uint16_t* w_up = mtp.tensor_hc("attn_hyper_connection.input_mix_weight_up.weight");
+#ifdef USE_MACA
+    w_dn = basalt::kernels::hc_fp8_as_bf16(w_dn, (int) LR, (int) HCN, m.cs);
+    w_up = basalt::kernels::hc_fp8_as_bf16(w_up, (int) HCN, (int) LR, m.cs);
+#endif
     const bool f8 = basalt::kernels::hc_fp8_mix_has(w_dn);
     if (f8 != basalt::kernels::hc_fp8_mix_has(w_up)) return false;   // one FP8 and one BF16 matrix: no read takes both
     const uint16_t* w_inj = f8 ? mtp.tensor_bf16("attn_hyper_connection.block_inject_weight.weight") : nullptr;

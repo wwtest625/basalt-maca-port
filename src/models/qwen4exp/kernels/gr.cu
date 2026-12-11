@@ -108,6 +108,10 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
 
     if ((hc_dim & 1) != 0 || (hc_lr & 1) != 0)
         throw std::invalid_argument("gr_read MMVF requires even hc*n_embd and hc_lr");
+#ifdef USE_MACA
+    w_down = hc_fp8_as_bf16(w_down, hc_lr, hc_dim, stream);
+    w_up = hc_fp8_as_bf16(w_up, hc_dim, hc_lr, stream);
+#endif
     native_gr_rms_norm_weighted(R, w_norm, ws.xn, n_embd, hc, eps, stream);
     bf16_gemv_fp32_mmvf(ws.xn, w_down, ws.lo, hc_dim, hc_lr, stream);
     native_gr_down_silu(ws.lo, hc_lr, hc, stream);

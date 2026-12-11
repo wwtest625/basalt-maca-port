@@ -33,6 +33,8 @@
 
 #include "basalt/models/qwen4exp/shape.hpp"
 
+#include "basalt/maca/maca_compat.cuh"
+
 namespace basalt::kernels {
 // the code once for each hidden size a shape with per-layer embeddings has: Flash-Next's copy is the code it always had
 #define PLE_NS ple_2560

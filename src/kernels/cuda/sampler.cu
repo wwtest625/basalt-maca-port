@@ -339,9 +339,9 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
 
 constexpr int kSelMax = kSamplerNarrowMax;   // the widest list the top_k kernels keep; a longer one takes the wide path
 #ifdef USE_MACA
-constexpr basalt_lane_mask_t kFullMask = BASALT_FULL_MASK;
+[[maybe_unused]] constexpr basalt_lane_mask_t kFullMask = BASALT_FULL_MASK;
 #else
-constexpr unsigned kFullMask = 0xFFFFFFFFu;
+[[maybe_unused]] constexpr unsigned kFullMask = 0xFFFFFFFFu;
 #endif
 
 // the list length: top_k as given, 0 (off) the whole vocabulary, never more than the vocabulary

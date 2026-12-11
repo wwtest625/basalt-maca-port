@@ -17,6 +17,8 @@
 
 #include "basalt/models/qwen4exp/shape.hpp"
 
+#include "basalt/maca/maca_compat.cuh"
+
 namespace basalt::kernels {
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;

@@ -282,12 +282,12 @@ __global__ void __launch_bounds__(WPB * WARP) q5k_head_top1_kernel(const Q5KBloc
     __shared__ Top wt[WPB];
     __shared__ bool last;
     {   // the weights are constant: the warp's first rows go to L2 before the wait
-        const int lane0 = threadIdx.x & 31;
+        [[maybe_unused]] const int lane0 = threadIdx.x & 31;
         const int r0 = blockIdx.x * WPB + (threadIdx.x >> 5), st = gridDim.x * WPB;
         for (int k = 0; k < kPfRows; ++k) {
             const int row = r0 + k * st;
             if (row >= n_out) break;
-            const char* base = reinterpret_cast<const char*>(w + (size_t) row * 10);
+            [[maybe_unused]] const char* base = reinterpret_cast<const char*>(w + (size_t) row * 10);
             // TODO(MACA-ACCURACY): L2 prefetch hints skipped on MACA (no numerical effect).
             (void) base;
         }

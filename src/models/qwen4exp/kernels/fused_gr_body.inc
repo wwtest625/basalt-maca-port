@@ -1,6 +1,5 @@
 // fused_gr_body.inc - the code of fused_gr.cu, included once per shape: Q4_NS names the namespace of the copy and Q4_SHAPE the
 // shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
-#include "basalt/maca/maca_compat.cuh"
 #ifdef USE_MACA
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #endif

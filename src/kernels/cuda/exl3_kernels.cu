@@ -802,7 +802,7 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
         const PairV8Bucket& bk0 = a.buckets[b0];
         const int g0 = a.grp_idx[bk0.idx_off + ((int) blockIdx.y - bk0.off)];
         const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g0] : (size_t) 0;
-        const char* t0 = (const char*) (a.grp_ptr[g0] + moff + (size_t) m * bk0.up_off) +
+        [[maybe_unused]] const char* t0 = (const char*) (a.grp_ptr[g0] + moff + (size_t) m * bk0.up_off) +
                          ((size_t) (band >> 1) * (size_t) kt_n * (size_t) bk0.n) * sizeof(uint32_t);
         // TODO(MACA-ACCURACY): L2 prefetch hint skipped on MACA (no numerical effect).
     }

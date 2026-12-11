@@ -22,25 +22,56 @@ namespace basalt::kernels {
 /// f16x2 as bf16x2, for values bf16 holds exactly (each half through f32)
 __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
     unsigned h;
+#ifdef USE_MACA
     // TODO(MACA-ACCURACY): bf16x2 RNE conversion in software.
-    { h = 0; }  // TODO(MACA-ACCURACY): bf16x2 conversion unavailable on MACA; replace with MATLASS.
+    { (void) f; h = 0; }  // TODO(MACA-ACCURACY): bf16x2 conversion unavailable on MACA; replace with MATLASS.
+#else
+    asm("{\n"
+        ".reg .f16 l, u;\n"
+        ".reg .f32 a, b;\n"
+        "mov.b32 {l, u}, %1;\n"
+        "cvt.f32.f16 a, l;\n"
+        "cvt.f32.f16 b, u;\n"
+        "cvt.rn.bf16x2.f32 %0, b, a;\n"
+        "}\n"
+        : "=r"(h)
+        : "r"(f));
+#endif
     return h;
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
     unsigned f;
-    const unsigned short v = (unsigned short) x;
+#ifdef USE_MACA
     // TODO(MACA-ACCURACY): FP8->half conversion unavailable on MACA; store 0.
     f = basalt_fp8x2_to_half2(x);
+#else
+    const unsigned short v = (unsigned short) x;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
+#endif
     return f16x2_bf16x2(f);
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
     unsigned f[4];
+#ifdef USE_MACA
     // TODO(MACA-ACCURACY): FP4 e2m1 conversion unavailable on MACA; store 0.
-    f[0] = 0;
+    (void) w;
+    f[0] = f[1] = f[2] = f[3] = 0;
+#else
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+        "}\n"
+        : "=r"(f[0]), "=r"(f[1]), "=r"(f[2]), "=r"(f[3])
+        : "r"(w));
+#endif
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
 }

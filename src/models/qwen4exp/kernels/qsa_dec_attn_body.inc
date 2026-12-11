@@ -1,6 +1,5 @@
 // qsa_dec_attn_body.inc - the code of qsa_dec_attn.cu, included once per shape: Q4_NS names the namespace of the copy and Q4_SHAPE the
 // shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
-#include "basalt/maca/maca_compat.cuh"
 namespace Q4_NS {
 namespace {
 

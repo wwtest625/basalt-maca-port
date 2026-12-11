@@ -744,6 +744,8 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     return;
 }
 #else
+void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
+                    void* stream) {
     if (rows <= 0 || nseg < 1) return;
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);

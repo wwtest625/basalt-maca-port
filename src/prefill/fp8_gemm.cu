@@ -33,6 +33,7 @@
 #include "basalt/log.hpp"
 
 #include <cublas_v2.h>
+#include "basalt/kernels/maca_capture.hpp"
 #include <mutex>
 
 namespace basalt::prefill::fp8 {
@@ -628,6 +629,7 @@ int g_fp8_n = 0;
 template <typename T>
 void fp8_maca_buf(T*& p, size_t& have, size_t need) {
     if (p != nullptr && have >= need) return;
+    kernels::RelaxedCapture relaxed;   // the first call may arrive inside a graph capture
     if (p) cudaFree(p);
     if (cudaMalloc(reinterpret_cast<void**>(&p), need) != cudaSuccess) {
         basalt::log::error("basalt", "prefill fp8: scratch allocation failed (%zu bytes)", need);
@@ -651,12 +653,15 @@ Fp8MacaCtx& fp8_maca_ctx(int dev, cudaStream_t st) {
     Fp8MacaCtx& ctx = g_fp8_ctx[g_fp8_n++];
     ctx.dev = dev;
     ctx.st = st;
-    const cublasStatus_t cs = cublasCreate(&ctx.h);
-    if (cs != CUBLAS_STATUS_SUCCESS) {
-        basalt::log::error("basalt", "prefill fp8: cublasCreate: %d", (int) cs);
-        std::exit(1);
+    {
+        kernels::RelaxedCapture relaxed;   // the first call may arrive inside a graph capture
+        const cublasStatus_t cs = cublasCreate(&ctx.h);
+        if (cs != CUBLAS_STATUS_SUCCESS) {
+            basalt::log::error("basalt", "prefill fp8: cublasCreate: %d", (int) cs);
+            std::exit(1);
+        }
+        cublasSetStream(ctx.h, st);
     }
-    cublasSetStream(ctx.h, st);
     return ctx;
 }
 

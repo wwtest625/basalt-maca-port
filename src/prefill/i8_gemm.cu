@@ -14,6 +14,7 @@
 #ifdef USE_MACA
 #include <cublas_v2.h>
 #include <mutex>
+#include "basalt/kernels/maca_capture.hpp"
 #endif
 #include "basalt/maca/maca_compat.cuh"
 #include "basalt/kernels/dp4a.hpp"
@@ -873,25 +874,28 @@ I8StreamCtx& i8_ctx_for(int dev, cudaStream_t st, size_t need_i32) {
         }
     }
     I8StreamCtx& ctx = *found;
-    if (ctx.handle == nullptr) {
-        const cublasStatus_t cs = cublasCreate(&ctx.handle);
-        if (cs != CUBLAS_STATUS_SUCCESS) {
-            basalt::log::error("basalt", "i8 gemm: cublasCreate: status %d", (int) cs);
-            std::exit(1);
+    {
+        kernels::RelaxedCapture relaxed;   // the first call may arrive inside a graph capture
+        if (ctx.handle == nullptr) {
+            const cublasStatus_t cs = cublasCreate(&ctx.handle);
+            if (cs != CUBLAS_STATUS_SUCCESS) {
+                basalt::log::error("basalt", "i8 gemm: cublasCreate: status %d", (int) cs);
+                std::exit(1);
+            }
+            cublasSetStream(ctx.handle, st);
         }
-        cublasSetStream(ctx.handle, st);
-    }
-    const size_t bytes = need_i32 * sizeof(int);
-    if (bytes > 0 && (ctx.scratch == nullptr || ctx.scratch_bytes < bytes)) {
-        if (ctx.scratch) {
-            cudaStreamSynchronize(st);
-            cudaFree(ctx.scratch);
+        const size_t bytes = need_i32 * sizeof(int);
+        if (bytes > 0 && (ctx.scratch == nullptr || ctx.scratch_bytes < bytes)) {
+            if (ctx.scratch) {
+                cudaStreamSynchronize(st);
+                cudaFree(ctx.scratch);
+            }
+            if (cudaMalloc(reinterpret_cast<void**>(&ctx.scratch), bytes) != cudaSuccess) {
+                basalt::log::error("basalt", "i8 gemm: scratch allocation failed (%zu bytes)", bytes);
+                std::exit(1);
+            }
+            ctx.scratch_bytes = bytes;
         }
-        if (cudaMalloc(reinterpret_cast<void**>(&ctx.scratch), bytes) != cudaSuccess) {
-            basalt::log::error("basalt", "i8 gemm: scratch allocation failed (%zu bytes)", bytes);
-            std::exit(1);
-        }
-        ctx.scratch_bytes = bytes;
     }
     return ctx;
 }

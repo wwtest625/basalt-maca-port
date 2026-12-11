@@ -18,6 +18,7 @@
 
 #include <cublas_v2.h>
 #include <mutex>
+#include "basalt/kernels/maca_capture.hpp"
 
 namespace basalt::prefill::q8 {
 namespace {
@@ -650,6 +651,7 @@ Q8MacaCtx& q8_maca_ctx(int dev, cudaStream_t st, size_t need) {
             break;
         }
     }
+    kernels::RelaxedCapture relaxed;   // the first call may arrive inside a graph capture
     if (!found) {
         if (g_q8_n >= kQ8MaxSlots) {
             basalt::log::error("basalt", "prefill q8: too many (device, stream) contexts");

@@ -14,6 +14,7 @@
 #include <cublas_v2.h>
 #include <mutex>
 #include <type_traits>
+#include "basalt/kernels/maca_capture.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -34,6 +35,7 @@ Fp8StreamCtx g_fp8_ctx[kMaxDev][kMaxStreams] = {};
 
 void fp8_buf(cudaStream_t st, std::uint16_t*& buf, size_t& have, size_t need) {
     if (buf == nullptr || have < need) {
+        RelaxedCapture relaxed;   // the first call may arrive inside a graph capture
         if (buf) {
             cudaStreamSynchronize(st);
             cudaFree(buf);
@@ -71,26 +73,29 @@ Fp8StreamCtx& fp8_ctx_for(int dev, cudaStream_t st, size_t xneed, size_t wneed, 
         }
     }
     Fp8StreamCtx& ctx = *found;
-    if (ctx.handle == nullptr) {
-        const cublasStatus_t cs = cublasCreate(&ctx.handle);
-        if (cs != CUBLAS_STATUS_SUCCESS) {
-            basalt::log::error("basalt", "fp8 gemm: cublasCreate: status %d", (int) cs);
-            std::exit(1);
+    {
+        RelaxedCapture relaxed;   // the first call may arrive inside a graph capture
+        if (ctx.handle == nullptr) {
+            const cublasStatus_t cs = cublasCreate(&ctx.handle);
+            if (cs != CUBLAS_STATUS_SUCCESS) {
+                basalt::log::error("basalt", "fp8 gemm: cublasCreate: status %d", (int) cs);
+                std::exit(1);
+            }
+            cublasSetStream(ctx.handle, st);
         }
-        cublasSetStream(ctx.handle, st);
-    }
-    fp8_buf(st, ctx.xbuf, ctx.xbytes, xneed);
-    fp8_buf(st, ctx.wbuf, ctx.wbytes, wneed);
-    if (ctx.prod == nullptr || ctx.pbytes < pneed) {
-        if (ctx.prod) {
-            cudaStreamSynchronize(st);
-            cudaFree(ctx.prod);
+        fp8_buf(st, ctx.xbuf, ctx.xbytes, xneed);
+        fp8_buf(st, ctx.wbuf, ctx.wbytes, wneed);
+        if (ctx.prod == nullptr || ctx.pbytes < pneed) {
+            if (ctx.prod) {
+                cudaStreamSynchronize(st);
+                cudaFree(ctx.prod);
+            }
+            if (cudaMalloc(reinterpret_cast<void**>(&ctx.prod), pneed) != cudaSuccess) {
+                basalt::log::error("basalt", "fp8 gemm: prod allocation failed (%zu bytes)", pneed);
+                std::exit(1);
+            }
+            ctx.pbytes = pneed;
         }
-        if (cudaMalloc(reinterpret_cast<void**>(&ctx.prod), pneed) != cudaSuccess) {
-            basalt::log::error("basalt", "fp8 gemm: prod allocation failed (%zu bytes)", pneed);
-            std::exit(1);
-        }
-        ctx.pbytes = pneed;
     }
     return ctx;
 }

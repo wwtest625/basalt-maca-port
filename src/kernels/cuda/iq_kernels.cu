@@ -1803,7 +1803,13 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
 
 // --exp gu_rows2=1: two rows a warp for the small windows (native_gu_rows2_kernel)
 static bool gu_rows2_on() {
+#ifdef USE_MACA
+    // Two rows a warp halves the gate/up block count on the one-token windows; measured
+    // bit-identical and faster on MACA (the NVIDIA default stays off).
+    static const bool on = basalt::core::exp_flag("gu_rows2", 1) != 0;
+#else
     static const bool on = basalt::core::exp_flag("gu_rows2", 0) != 0;
+#endif
     return on;
 }
 

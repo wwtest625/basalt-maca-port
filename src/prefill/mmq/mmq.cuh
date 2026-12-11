@@ -184,7 +184,13 @@ GGML_CUDA_MMQ_ACCESSOR(int, I, I)
 GGML_CUDA_MMQ_ACCESSOR(int, J, J)
 GGML_CUDA_MMQ_ACCESSOR(ggml_cuda_mmq_sram_layout, sram_layout, sram_layout)
 GGML_CUDA_MMQ_ACCESSOR(int, K_vram, K_vram)
+#ifdef USE_MACA
+// Disable stream-k fixup on MACA (avoids pool tmp_fixup ATU fault under MTP/graph capture;
+// uses standard block_nums_xy_tiling path).
+static constexpr __host__ __device__ bool ggml_cuda_mmq_get_stream_k(ggml_type, int, bool) { return false; }
+#else
 GGML_CUDA_MMQ_ACCESSOR(bool, stream_k, stream_k)
+#endif
 GGML_CUDA_MMQ_ACCESSOR(int, fallback, fallback)
 
 #undef GGML_CUDA_MMQ_ACCESSOR

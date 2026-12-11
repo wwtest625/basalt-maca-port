@@ -19,8 +19,10 @@
 #include "basalt/maca/maca_compat.cuh"
 #include "basalt/kernels/dp4a.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -919,33 +921,59 @@ __global__ void i8_epilogue_kernel(const int* __restrict__ sums, const float* __
         static_cast<float*>(dst)[t * ld + r] = v;
 }
 
-// row_ids form (tokens <= kGemvMaxT): one int32 dot per (token, row), row_id < 0 -> row 0.
+// row_ids form: one int32 dot per (token, row), row_id < 0 -> row 0.  A 32-lane sub-warp reads
+// 16-byte chunks with int4 and accumulates four signed bytes per DP4A; int32 addition is assoc-
+// iative modulo 2^32, so the reduction order change is bit-identical to the original byte loop.
+// The scalar fallback keeps the exact result on misaligned inputs.
 __global__ void i8_rowids_kernel(const int8_t* __restrict__ w, const int32_t* __restrict__ ids,
                                  const int8_t* __restrict__ act, int cols, int tokens,
                                  const float* __restrict__ sa, const float* __restrict__ sw,
                                  void* __restrict__ dst, int64_t ld, int rows, int epi, int scale_outside) {
-    const int64_t row = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= (int64_t) rows * tokens) return;
-    const int r = (int) (row % (int64_t) rows), t = (int) (row / (int64_t) rows);
-    const int id = ids ? ids[r] : r;
-    const int wr = id >= 0 ? id : 0;
-    const int8_t* wrp = w + (int64_t) wr * cols;
-    const int8_t* ap = act + (int64_t) t * cols;
-    int acc = 0;
-    for (int k = 0; k < cols; ++k) acc += (int) wrp[k] * (int) ap[k];
-    float v;
-    if (scale_outside)
-        v = (float) acc;
-    else
-        // The output row r reads weight row wr (row_ids[r]) and that row's scale sw[wr].
-        v = __fmul_rn(__fmul_rn((float) acc, sa[t]), sw[wr]);
-    if (epi == (int) Epilogue::StoreBF16)
-        static_cast<__nv_bfloat16*>(dst)[t * ld + r] = __float2bfloat16_rn(v);
-    else if (epi == (int) Epilogue::Add) {
-        float* out = static_cast<float*>(dst) + t * ld + r;
-        *out = __fadd_rn(*out, v);
-    } else
-        static_cast<float*>(dst)[t * ld + r] = v;
+    const int64_t total = (int64_t) rows * tokens;
+    const bool aligned = (((uintptr_t) w | (uintptr_t) act) & 15) == 0 && (cols & 15) == 0;
+    const int lane = threadIdx.x & 31;
+    const int64_t row0 = ((int64_t) blockIdx.x * 4 + (threadIdx.x >> 5));
+    const int64_t stride = (int64_t) gridDim.x * 4;
+    for (int64_t row = row0; row < total; row += stride) {
+        const int r = (int) (row % (int64_t) rows), t = (int) (row / (int64_t) rows);
+        const int id = ids ? ids[r] : r;
+        const int wr = id >= 0 ? id : 0;
+        const int8_t* wrp = w + (int64_t) wr * cols;
+        const int8_t* ap = act + (int64_t) t * cols;
+        int acc = 0;
+        if (aligned) {
+            const int4* qw = reinterpret_cast<const int4*>(wrp);
+            const int4* qa = reinterpret_cast<const int4*>(ap);
+            for (int k = lane; k < (cols >> 4); k += 32) {
+                const int4 wv = qw[k], av = qa[k];
+                acc = DP4A(wv.x, av.x, acc);
+                acc = DP4A(wv.y, av.y, acc);
+                acc = DP4A(wv.z, av.z, acc);
+                acc = DP4A(wv.w, av.w, acc);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        } else {
+            if (lane == 0) {
+                for (int k = 0; k < cols; ++k) acc += (int) wrp[k] * (int) ap[k];
+            }
+        }
+        if (lane == 0) {
+            float v;
+            if (scale_outside)
+                v = (float) acc;
+            else
+                // The output row r reads weight row wr (row_ids[r]) and that row's scale sw[wr].
+                v = __fmul_rn(__fmul_rn((float) acc, sa[t]), sw[wr]);
+            if (epi == (int) Epilogue::StoreBF16)
+                static_cast<__nv_bfloat16*>(dst)[t * ld + r] = __float2bfloat16_rn(v);
+            else if (epi == (int) Epilogue::Add) {
+                float* out = static_cast<float*>(dst) + t * ld + r;
+                *out = __fadd_rn(*out, v);
+            } else
+                static_cast<float*>(dst)[t * ld + r] = v;
+        }
+    }
 }
 
 void i8_epilogue(const int* sums, const float* sa, const float* sw, void* dst, int64_t ld, int rows,
@@ -977,11 +1005,15 @@ void i8_maca_segmented(const Segment* seg, int nseg, int64_t w_cols, const void*
         }
         const float* w_scale = sg.scales ? sg.scales : plane_scales(const_cast<void*>(sg.w), sg.rows, w_cols);
 
+        // The row-id path needs a per-row dot; the no-map path takes mcBLAS's INT8 GEMM above
+        // kGemvMaxT tokens.  Batch windows are kept on the dot kernel: mcBLAS GEMM under an mcGraph
+        // capture with several slots stalls the batch path.
         if (sg.row_ids != nullptr || tokens <= kGemvMaxT) {
             // Exact int32 accumulation path; row_id < 0 reads row 0.
-            const int block = 256;
+            const int block = 128;   // four 32-lane sub-warps, one (token,row) each
             const int64_t total = (int64_t) rows * tokens;
-            i8_rowids_kernel<<<(unsigned) ((total + block - 1) / block), block, 0, st>>>(
+            const unsigned grid = (unsigned) std::min<int64_t>(65535, (total + 3) / 4);
+            i8_rowids_kernel<<<grid, block, 0, st>>>(
                 static_cast<const int8_t*>(sg.w), sg.row_ids, static_cast<const int8_t*>(act), (int) w_cols,
                 (int) tokens, a_scale, w_scale, sg.dst, sg.ld_dst, rows, (int) epi, 0);
             continue;

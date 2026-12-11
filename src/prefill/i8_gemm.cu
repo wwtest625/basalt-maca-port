@@ -1007,8 +1007,13 @@ void i8_maca_segmented(const Segment* seg, int nseg, int64_t w_cols, const void*
 
         // The row-id path needs a per-row dot; the no-map path takes mcBLAS's INT8 GEMM above
         // kGemvMaxT tokens.  Batch windows are kept on the dot kernel: mcBLAS GEMM under an mcGraph
-        // capture with several slots stalls the batch path.
-        if (sg.row_ids != nullptr || tokens <= kGemvMaxT) {
+        // capture with several slots stalls the batch path.  Merged windows can exceed kGemvMaxT
+        // (R = 9..20 at --max-running 5 --spec 4), so force the dot kernel whenever the stream is
+        // being captured -- mcBLAS GEMM inside mcGraph capture hangs the batch path.
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing =
+            (cudaStreamIsCapturing(st, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone);
+        if (sg.row_ids != nullptr || tokens <= kGemvMaxT || capturing) {
             // Exact int32 accumulation path; row_id < 0 reads row 0.
             const int block = 128;   // four 32-lane sub-warps, one (token,row) each
             const int64_t total = (int64_t) rows * tokens;

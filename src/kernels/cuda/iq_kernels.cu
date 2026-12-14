@@ -1449,7 +1449,12 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1 split; the per-expe
         W r;
 #pragma unroll
         for (int i = 0; i < 2; ++i) r.v[i] = get_int_from_table_16(get_int_b4(b->qs, 2 * iqs + i), kvalues_fp4);
+#ifdef USE_MACA
+        const uint32_t d4 = __ldg(reinterpret_cast<const uint32_t*>(b->d));
+        r.d4 = nvfp4_scale_dev((d4 >> (8 * iqs)) & 0xFFu);
+#else
         r.d4 = nvfp4_scale_dev(b->d[iqs]);
+#endif
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1525,8 +1530,13 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
             if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
     };
     if constexpr (KC > 0) {
+#ifdef USE_MACA
+#pragma unroll 1
+        for (int k = lane; k < KC; k += 32) call(k);
+#else
 #pragma unroll
         for (int k = lane; k < KC; k += 32) call(k);
+#endif
     } else {
         for (int k = lane; k < nb * F::ipb; k += 32) call(k);
     }
@@ -1846,6 +1856,15 @@ __global__ void __launch_bounds__(256) native_gu_rows2_kernel(const unsigned lon
         if (e1 - e0 == 1) {
             const block_q8_1* x = xq + (size_t) ent_tok[e0] * xb;
             float s0 = 0.0f, s1 = 0.0f;
+#ifdef USE_MACA
+#pragma unroll 1
+            for (int k = lane; k < KC; k += 32) {
+                const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                const block_q8_1* xk = x + kbx * (F::qk / 32);
+                s0 += S::apply(S::template load<false>(wr0, kbx, iqs, nullptr), xk, iqs);
+                s1 += S::apply(S::template load<false>(wr1, kbx, iqs, nullptr), xk, iqs);
+            }
+#else
 #pragma unroll
             for (int k = lane; k < KC; k += 32) {
                 const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
@@ -1854,6 +1873,7 @@ __global__ void __launch_bounds__(256) native_gu_rows2_kernel(const unsigned lon
                 s0 += S::apply(w0, x + kbx * (F::qk / 32), iqs);
                 s1 += S::apply(w1, x + kbx * (F::qk / 32), iqs);
             }
+#endif
             float s2[2] = { warp_sum(s0), warp_sum(s1) };
             tail_scale<TG>(s2, sc);
             if (lane < 2) dst[(size_t) e0 * L.n_ff + r0 + lane] = s2[lane];
@@ -2410,7 +2430,11 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
 // native_down_kernel with the entries taken GRP_NC at a time.  DEP: launched as a programmatic dependent - the
 // block's first group's weight rows are prefetched into L2 before the wait (and, for IQ4_NL, loaded into registers).
 template<int TD, bool DEP = false, int KC = 0>
+#ifdef USE_MACA
+__global__ void __launch_bounds__(256, 2) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+#else
 __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+#endif
                                                                 const int32_t* __restrict__ grp_start,
                                                                 const int32_t* __restrict__ n_groups,
                                                                 const int32_t* __restrict__ ent_dst,

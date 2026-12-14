@@ -2875,7 +2875,7 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
 #ifdef USE_MACA
-    constexpr int B = 4;
+    constexpr int B = (NC <= 2 ? 4 : 2);
 #else
     constexpr int B = 8;
 #endif

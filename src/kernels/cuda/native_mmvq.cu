@@ -2874,7 +2874,11 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     float acc[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+#ifdef USE_MACA
+    constexpr int B = 4;
+#else
     constexpr int B = 8;
+#endif
     for (int s0 = 0; s0 < steps; s0 += B) {
         uint4 wq[B];
 #pragma unroll
@@ -2990,11 +2994,20 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
     }
 #ifdef USE_MACA
     // TODO(MACA-ACCURACY): the wide/as path uses scalar pseudo-MMA (qc_mma).  Slice columns
-    // into groups of at most 3 and run the exact DP4A GEMV kernel for each slice (4 rows/block).
+    // into groups of up to step (default 8, configurable via BASALT_MACA_Q8P_STEP=1..8) and
+    // run the exact DP4A GEMV kernel for each slice (4 rows/block) so T=4..8 reads weights once.
     (void) shape;
+    static const int step = []() {
+        const char* env = std::getenv("BASALT_MACA_Q8P_STEP");
+        if (env && *env) {
+            const int v = std::atoi(env);
+            if (v >= 1 && v <= 8) return v;
+        }
+        return 8;
+    }();
     const int rows = 4;
-    for (int c0 = 0; c0 < ncols; c0 += 3) {
-        const int cnt = std::min(3, ncols - c0);
+    for (int c0 = 0; c0 < ncols; c0 += step) {
+        const int cnt = std::min(step, ncols - c0);
         SegArgs sa{};
         int send = 0;
         for (int i = 0; i < 3; ++i) {
@@ -3007,9 +3020,16 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
             sa.y[i] = y[k] + (size_t) c0 * n_out[k];
             if (((uintptr_t) sa.x[i] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
         }
-        if (cnt == 1) launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap);
-        else if (cnt == 2) launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap);
-        else launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap);
+        switch (cnt) {
+        case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
+        case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
+        case 3: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
+        case 4: launch_pdl(native_q8p_chain_gemv_kernel<4>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
+        case 5: launch_pdl(native_q8p_chain_gemv_kernel<5>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
+        case 6: launch_pdl(native_q8p_chain_gemv_kernel<6>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
+        case 7: launch_pdl(native_q8p_chain_gemv_kernel<7>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
+        default: launch_pdl(native_q8p_chain_gemv_kernel<8>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
+        }
     }
     return;
 #else
@@ -3085,10 +3105,25 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(x_q8_1);
     validate_stream(stream);
+#ifdef USE_MACA
+    static const int max_nc = []() {
+        const char* env = std::getenv("BASALT_MACA_I8ROW_MAX_NC");
+        if (env && *env) {
+            const int v = std::atoi(env);
+            if (v >= 1 && v <= 8) return v;
+        }
+        return 8;
+    }();
+    if (ncols > max_nc || n_in % 512 != 0) {
+        for (int i = 0; i < n; ++i) native_i8row_mmvq(mats[i].w, x_q8_1, mats[i].y, n_in, mats[i].n_out, ncols, stream);
+        return;
+    }
+#else
     if (ncols > 3 || n_in % 512 != 0) {   // the tensor-core tiles (or the 8-block steps): the same chain, a launch each
         for (int i = 0; i < n; ++i) native_i8row_mmvq(mats[i].w, x_q8_1, mats[i].y, n_in, mats[i].n_out, ncols, stream);
         return;
     }
+#endif
     I8Mats m{};
     int end = 0;
     for (int i = 0; i < 3; ++i) {
@@ -3109,7 +3144,16 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     switch (ncols) {
     case 1: launch_pdl(native_i8row_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
     case 2: launch_pdl(native_i8row_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+#ifdef USE_MACA
+    case 3: launch_pdl(native_i8row_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 4: launch_pdl(native_i8row_gemv_kernel<4>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 5: launch_pdl(native_i8row_gemv_kernel<5>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 6: launch_pdl(native_i8row_gemv_kernel<6>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 7: launch_pdl(native_i8row_gemv_kernel<7>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    default: launch_pdl(native_i8row_gemv_kernel<8>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+#else
     default: launch_pdl(native_i8row_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+#endif
     }
     launch_check();
 }
@@ -3154,7 +3198,19 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     validate_stream(stream);
     const auto* codes = static_cast<const int8_t*>(weights);
     const auto* rs = reinterpret_cast<const float*>(codes + std::size_t(n_out) * n_in);
+#ifdef USE_MACA
+    static const int max_nc = []() {
+        const char* env = std::getenv("BASALT_MACA_I8ROW_MAX_NC");
+        if (env && *env) {
+            const int v = std::atoi(env);
+            if (v >= 1 && v <= 8) return v;
+        }
+        return 8;
+    }();
+    if (ncols <= max_nc && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
+#else
     if (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
+#endif
         const I8RowMat m{weights, y, n_out};
         native_i8row_mmvq_multi(&m, 1, x_q8_1, n_in, ncols, stream);
         return;

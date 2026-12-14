@@ -581,6 +581,86 @@ void launch_staged(int depth, const GrMulti& c, dim3 grid, size_t smem, cudaStre
     else launch_pdl(gr_down_staged_kernel<MT>, grid, block, smem, st, c);
 }
 
+#ifdef USE_MACA
+// Single-buffered low-register gr_down for MACA: drops the software cp.async ring (saving 48+ regs/thread)
+// and uses fewer warps per block (2 or 4) to expand the grid from 33 blocks to 65..130 blocks on C600-A.
+// Each lane's dot8v and warp_sum reduction order is bitwise identical to gr_down_staged_kernel.
+template <int MAX_T, int BLOCK_WARPS>
+__global__ void __launch_bounds__(BLOCK_WARPS * 32) gr_down_maca_kernel(GrMulti m) {
+    constexpr int BTHREADS = BLOCK_WARPS * 32;
+    constexpr int DBLOCKS = LR / BLOCK_WARPS;
+    extern __shared__ __align__(16) float4 hbuf[];      // 1 buffer: [T][2][H_TILE/8] float4
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int T = m.T;
+    const bool inject_block = int(blockIdx.x) >= DBLOCKS;
+    const int row = inject_block ? ((int(blockIdx.x) - DBLOCKS) * BLOCK_WARPS + warp)
+                                 : (int(blockIdx.x) * BLOCK_WARPS + warp);
+    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || row >= HC));
+    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
+    const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
+    float acc[MAX_T];
+#pragma unroll
+    for (int k = 0; k < MAX_T; ++k) acc[k] = 0.0f;
+    pdl_wait();
+#pragma unroll 1
+    for (int h = 0; h < N_HTILES; ++h) {
+        for (int i = t; i < T * (H_TILE / 4); i += BTHREADS) {
+            const int k = i / (H_TILE / 4), s4 = i - k * (H_TILE / 4);
+            const float* src = m.xn + (size_t) k * D + (size_t) h * H_TILE + (size_t) s4 * 4;
+            hbuf[(size_t) k * (H_TILE / 4) + (s4 & 1) * (H_TILE / 8) + (s4 >> 1)] =
+                *reinterpret_cast<const float4*>(src);
+        }
+        __syncthreads();
+        if (active) {
+            uint4 wv[HQ];
+#pragma unroll
+            for (int q = 0; q < HQ; ++q) wv[q] = __ldg(w4 + h * (H_TILE / 8) + lane + 32 * q);
+#pragma unroll
+            for (int q = 0; q < HQ; ++q) {
+                const int j = lane + 32 * q;
+#pragma unroll
+                for (int k = 0; k < MAX_T; ++k) {
+                    if (k < T) {
+                        const float4* pk = hbuf + (size_t) k * (H_TILE / 4);
+                        acc[k] += dot8v(wv[q], pk[j], pk[H_TILE / 8 + j]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (!active) return;
+    float s[MAX_T];
+#pragma unroll
+    for (int k = 0; k < MAX_T; ++k) s[k] = k < T ? warp_sum(acc[k]) : 0.0f;
+#pragma unroll
+    for (int k = 0; k < MAX_T; ++k) {
+        if (k >= T || lane != k) continue;
+        if (inject_block) {
+            m.a[k].inject_out[row] = s[k];
+        } else {
+            const float x = s[k] / (float) HC;
+            m.a[k].lo[row] = x / (1.0f + __expf(-x));
+        }
+    }
+}
+
+template <int MT>
+void launch_maca_down(int block_warps, const GrMulti& c, int ct, cudaStream_t st) {
+    const size_t smem = (size_t) ct * H_TILE * sizeof(float);
+    if (block_warps == 4) {
+        const unsigned blocks = unsigned(LR / 4 + (HC + 3) / 4);
+        launch_pdl(gr_down_maca_kernel<MT, 4>, dim3(blocks), dim3(128), smem, st, c);
+    } else if (block_warps == 8) {
+        const unsigned blocks = unsigned(LR / 8 + (HC + 7) / 8);
+        launch_pdl(gr_down_maca_kernel<MT, 8>, dim3(blocks), dim3(256), smem, st, c);
+    } else {
+        const unsigned blocks = unsigned(LR / 2 + (HC + 1) / 2);
+        launch_pdl(gr_down_maca_kernel<MT, 2>, dim3(blocks), dim3(64), smem, st, c);
+    }
+}
+#endif
+
 // A failed opt-in is fatal on a card that reports one; a card that reports none is sliced by capacity instead.
 template <typename K>
 void gr_opt_in(K kernel, int bytes, int optin) {
@@ -623,6 +703,13 @@ int down_chunk(bool staged, int* tile_out) {
             gr_opt_in(gr_down_staged_deep_kernel<6, 3>, want_staged, optin);
             gr_opt_in(gr_down_staged_deep_kernel<6, 4>, want_staged, optin);
             gr_opt_in(gr_down_staged_deep_kernel<6, 5>, want_staged, optin);
+#ifdef USE_MACA
+            int want_maca = (int) (kFusedGrMaxT * H_TILE * sizeof(float));
+            if (optin > 0 && want_maca > optin) want_maca = optin;
+            gr_opt_in(gr_down_maca_kernel<kFusedGrMaxT, 2>, want_maca, optin);
+            gr_opt_in(gr_down_maca_kernel<kFusedGrMaxT, 4>, want_maca, optin);
+            gr_opt_in(gr_down_maca_kernel<kFusedGrMaxT, 8>, want_maca, optin);
+#endif
             cudaGetLastError();      // drop any error of a card that reports no opt-in
             int per_block = 0;
             cudaDeviceGetAttribute(&per_block, cudaDevAttrMaxSharedMemoryPerBlock, dev);
@@ -673,7 +760,23 @@ void launch_multi(const GrMulti& m_in, int variant, cudaStream_t st, unsigned lo
         const size_t smem = (size_t) ct * per_tok;
         const dim3 dg(DOWN_BLOCKS + 1), db(THREADS);
         if (staged) {
+#ifdef USE_MACA
+            static const int maca_warps = []() {
+                const char* env = std::getenv("BASALT_MACA_GR_DOWN_WARPS");
+                if (env && *env) {
+                    const int v = std::atoi(env);
+                    if (v == 0 || v == 2 || v == 4 || v == 8) return v;
+                }
+                return 8;
+            }();
+            if (maca_warps > 0) {
+                launch_maca_down<kFusedGrMaxT>(maca_warps, c, ct, st);
+            } else {
+                launch_staged<kFusedGrMaxT>(3, c, dg, smem, st);
+            }
+#else
             launch_staged<kFusedGrMaxT>(3, c, dg, smem, st);   // three weight tiles in flight per warp
+#endif
         } else {
             launch_pdl(gr_down_multi_kernel<N>, dg, db, smem, st, c);
         }

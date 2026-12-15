@@ -1879,6 +1879,19 @@ __global__ void __launch_bounds__(256) native_gu_rows2_kernel(const unsigned lon
             if (lane < 2) dst[(size_t) e0 * L.n_ff + r0 + lane] = s2[lane];
             continue;
         }
+#ifdef USE_MACA
+        if (e1 - e0 == 2) {
+            const int off2[2] = { ent_tok[e0] * xb, ent_tok[e0 + 1] * xb };
+            for (int j = 0; j < 2; ++j) {
+                const uint8_t* wr = j == 0 ? wr0 : wr1;
+                float s2[2];
+                row_dot_multi<TG, 2, true, false, KC>(wr, xq, off2, 2, nb, lane, s2, nullptr);
+                tail_scale<TG>(s2, sc);
+                if (lane < 2) dst[(size_t) (e0 + lane) * L.n_ff + r0 + j] = s2[lane];
+            }
+            continue;
+        }
+#endif
         for (int j = 0; j < 2; ++j) {
             const uint8_t* wr = j == 0 ? wr0 : wr1;
             for (int e = e0; e < e1; ++e) {
@@ -2746,7 +2759,11 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
                 int off[GRP_NC];
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
+#ifdef USE_MACA
+                float s[GRP_NC] = {};
+#else
                 float s[GRP_NC];
+#endif
                 row_dot_sub8<TD, GRP_NC, false, kSub8Kc>(wr, hq, off, n, K, t, s);
                 tail_scale<TD>(s, sc);
 #pragma unroll
@@ -3429,6 +3446,34 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
                  float* out, bool dep = false) {
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+#ifdef USE_MACA
+    else if constexpr (TD == 40) {
+        static const bool use_sub8 = []() {
+            const char* env = std::getenv("BASALT_MACA_DOWN_SUB8");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        if (L.n_ff == 512) {
+            if (use_sub8 && !dep) {
+                const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
+                native_down_sub8_kernel<40, false, 32><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            } else if (dep) {
+                launch_dependent(native_down_multi_kernel<TD, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            } else {
+                native_down_multi_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            }
+            return;
+        }
+        if (!g_grouped_v1 && down_sub8<TD>(L)) {
+            const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
+            if (dep) launch_dependent(native_down_sub8_kernel<TD, true>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            return;
+        }
+        if (dep) launch_dependent(native_down_multi_kernel<TD, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else native_down_multi_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        return;
+    }
+#endif
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
         if constexpr (TD == 40) {

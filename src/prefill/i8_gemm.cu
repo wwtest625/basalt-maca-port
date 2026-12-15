@@ -952,7 +952,7 @@ __global__ void i8_rowids_kernel(const int8_t* __restrict__ w, const int32_t* __
                 acc = DP4A(wv.w, av.w, acc);
             }
 #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+            for (int off = 16; off > 0; off >>= 1) acc += basalt_shfl_xor(acc, off, 32);
         } else {
             if (lane == 0) {
                 for (int k = 0; k < cols; ++k) acc += (int) wrp[k] * (int) ap[k];
@@ -972,6 +972,60 @@ __global__ void i8_rowids_kernel(const int8_t* __restrict__ w, const int32_t* __
                 *out = __fadd_rn(*out, v);
             } else
                 static_cast<float*>(dst)[t * ld + r] = v;
+        }
+    }
+}
+
+// Multi-token weight-sharing variant of i8_rowids_kernel (aligned inputs): one 32-lane sub-warp
+// loads each weight row once and accumulates NT tokens simultaneously via DP4A (exact int32).
+template <int NT>
+__global__ void i8_rowids_multi_kernel(const int8_t* __restrict__ w, const int32_t* __restrict__ ids,
+                                       const int8_t* __restrict__ act, int cols, int t0,
+                                       const float* __restrict__ sa, const float* __restrict__ sw,
+                                       void* __restrict__ dst, int64_t ld, int rows, int epi, int scale_outside) {
+    const int lane = threadIdx.x & 31;
+    const int64_t row0 = (int64_t) blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int64_t stride = (int64_t) gridDim.x * 4;
+    const int cols16 = cols >> 4;
+    for (int64_t r64 = row0; r64 < rows; r64 += stride) {
+        const int r = (int) r64;
+        const int id = ids ? ids[r] : r;
+        const int wr = id >= 0 ? id : 0;
+        const int4* qw = reinterpret_cast<const int4*>(w + (int64_t) wr * cols);
+        int acc[NT];
+#pragma unroll
+        for (int ti = 0; ti < NT; ++ti) acc[ti] = 0;
+        for (int k = lane; k < cols16; k += 32) {
+            const int4 wv = qw[k];
+#pragma unroll
+            for (int ti = 0; ti < NT; ++ti) {
+                const int4* qa = reinterpret_cast<const int4*>(act + (int64_t) (t0 + ti) * cols);
+                const int4 av = qa[k];
+                acc[ti] = DP4A(wv.x, av.x, acc[ti]);
+                acc[ti] = DP4A(wv.y, av.y, acc[ti]);
+                acc[ti] = DP4A(wv.z, av.z, acc[ti]);
+                acc[ti] = DP4A(wv.w, av.w, acc[ti]);
+            }
+        }
+#pragma unroll
+        for (int ti = 0; ti < NT; ++ti) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc[ti] += basalt_shfl_xor(acc[ti], off, 32);
+        }
+        if (lane == 0) {
+            const float sw_r = scale_outside ? 1.0f : sw[wr];
+#pragma unroll
+            for (int ti = 0; ti < NT; ++ti) {
+                const int t = t0 + ti;
+                const float v = scale_outside ? (float) acc[ti] : __fmul_rn(__fmul_rn((float) acc[ti], sa[t]), sw_r);
+                if (epi == (int) Epilogue::StoreBF16)
+                    static_cast<__nv_bfloat16*>(dst)[t * ld + r] = __float2bfloat16_rn(v);
+                else if (epi == (int) Epilogue::Add) {
+                    float* out = static_cast<float*>(dst) + t * ld + r;
+                    *out = __fadd_rn(*out, v);
+                } else
+                    static_cast<float*>(dst)[t * ld + r] = v;
+            }
         }
     }
 }
@@ -1015,12 +1069,37 @@ void i8_maca_segmented(const Segment* seg, int nseg, int64_t w_cols, const void*
             (cudaStreamIsCapturing(st, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone);
         if (sg.row_ids != nullptr || tokens <= kGemvMaxT || capturing) {
             // Exact int32 accumulation path; row_id < 0 reads row 0.
-            const int block = 128;   // four 32-lane sub-warps, one (token,row) each
-            const int64_t total = (int64_t) rows * tokens;
-            const unsigned grid = (unsigned) std::min<int64_t>(65535, (total + 3) / 4);
-            i8_rowids_kernel<<<grid, block, 0, st>>>(
-                static_cast<const int8_t*>(sg.w), sg.row_ids, static_cast<const int8_t*>(act), (int) w_cols,
-                (int) tokens, a_scale, w_scale, sg.dst, sg.ld_dst, rows, (int) epi, 0);
+            const int block = 128;   // four 32-lane sub-warps
+            const bool aligned = (((uintptr_t) sg.w | (uintptr_t) act) & 15) == 0 && (w_cols & 15) == 0;
+            if (aligned && tokens > 1) {
+                const unsigned grid = (unsigned) std::min<int64_t>(65535, ((int64_t) rows + 3) / 4);
+                for (int t0 = 0; t0 < (int) tokens; t0 += 4) {
+                    const int nt = std::min(4, (int) tokens - t0);
+                    if (nt == 1) {
+                        i8_rowids_multi_kernel<1><<<grid, block, 0, st>>>(
+                            static_cast<const int8_t*>(sg.w), sg.row_ids, static_cast<const int8_t*>(act),
+                            (int) w_cols, t0, a_scale, w_scale, sg.dst, sg.ld_dst, rows, (int) epi, 0);
+                    } else if (nt == 2) {
+                        i8_rowids_multi_kernel<2><<<grid, block, 0, st>>>(
+                            static_cast<const int8_t*>(sg.w), sg.row_ids, static_cast<const int8_t*>(act),
+                            (int) w_cols, t0, a_scale, w_scale, sg.dst, sg.ld_dst, rows, (int) epi, 0);
+                    } else if (nt == 3) {
+                        i8_rowids_multi_kernel<3><<<grid, block, 0, st>>>(
+                            static_cast<const int8_t*>(sg.w), sg.row_ids, static_cast<const int8_t*>(act),
+                            (int) w_cols, t0, a_scale, w_scale, sg.dst, sg.ld_dst, rows, (int) epi, 0);
+                    } else {
+                        i8_rowids_multi_kernel<4><<<grid, block, 0, st>>>(
+                            static_cast<const int8_t*>(sg.w), sg.row_ids, static_cast<const int8_t*>(act),
+                            (int) w_cols, t0, a_scale, w_scale, sg.dst, sg.ld_dst, rows, (int) epi, 0);
+                    }
+                }
+            } else {
+                const int64_t total = (int64_t) rows * tokens;
+                const unsigned grid = (unsigned) std::min<int64_t>(65535, (total + 3) / 4);
+                i8_rowids_kernel<<<grid, block, 0, st>>>(
+                    static_cast<const int8_t*>(sg.w), sg.row_ids, static_cast<const int8_t*>(act), (int) w_cols,
+                    (int) tokens, a_scale, w_scale, sg.dst, sg.ld_dst, rows, (int) epi, 0);
+            }
             continue;
         }
 

@@ -2870,7 +2870,11 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     const bool valid = row < n_out;
     const int r = valid ? row : n_out - 1;
     const uint8_t* wr = reinterpret_cast<const uint8_t*>(m.w[k] + (size_t) r * n_in) + 16 * lane;
+#ifdef USE_MACA
+    const int b = lane >> 1, h = lane & 1;
+#else
     const int b = lane >> 1, h = lane & 1, src = 2 * (lane & 3);
+#endif
     float acc[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
@@ -2929,20 +2933,35 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
                 int v = DP4A(int(wq[i].x), u[0], DP4A(int(wq[i].y), u[1], DP4A(int(wq[i].z), u[2], DP4A(int(wq[i].w), u[3], 0))));
                 v += basalt_shfl_xor(v, 1, 32);
                 const float dx = __low2float(xb->ds);
+#ifdef USE_MACA
+                // Lanes 0, 2, 4, 6 hold chains 0..3: j=0 needs zero shuffle, j=1..3 use constant-offset shfl_down
+                // (avoiding 8 variable-index ds_bpermute shuffles per column per step) with bitwise identical FMA order.
+                acc[c] = fmaf(dx, float(v), acc[c]);
+                acc[c] = fmaf(basalt_shfl_down(dx, 8, 32), float(basalt_shfl_down(v, 8, 32)), acc[c]);
+                acc[c] = fmaf(basalt_shfl_down(dx, 16, 32), float(basalt_shfl_down(v, 16, 32)), acc[c]);
+                acc[c] = fmaf(basalt_shfl_down(dx, 24, 32), float(basalt_shfl_down(v, 24, 32)), acc[c]);
+#else
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int vj = basalt_shfl(v, src + 8 * j, 32);
                     const float dj = basalt_shfl(dx, src + 8 * j, 32);
                     acc[c] = fmaf(dj, float(vj), acc[c]);
                 }
+#endif
             }
         }
     }
     const float sc = valid ? __ldg(m.s[k] + row) : 0.0f;
 #pragma unroll
     for (int c = 0; c < NC; ++c) {   // lane i holds chain i: (c0 + c1) + (c2 + c3)
+#ifdef USE_MACA
+        // Chains 0..3 sit in lanes 0, 2, 4, 6: lane 0 gets c0+c1, lane 4 gets c2+c3.
+        const float s01 = __fadd_rn(acc[c], basalt_shfl_down(acc[c], 2, 32));
+        const float s23 = basalt_shfl_down(s01, 4, 32);
+#else
         const float s01 = __fadd_rn(acc[c], basalt_shfl_down(acc[c], 1, 32));
         const float s23 = basalt_shfl_down(s01, 2, 32);
+#endif
         if (valid && lane == 0) m.y[k][(size_t) c * n_out + row] = __fmul_rn(__fadd_rn(s01, s23), sc);
     }
 }

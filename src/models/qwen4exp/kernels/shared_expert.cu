@@ -213,8 +213,12 @@ __global__ void scale_and_quantize(float* out, const float* g, const float* x, Q
 }  // namespace
 
 void shared_expert_gated_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, const float* g,
-                              float* out, int64_t n_ff, const float* x, void* routed, void* stream) {
-    shared_expert_multi_rows(n_tok, nw, gate, up, out, 2048, n_ff, stream);
+                              float* out, int64_t n_ff, const float* x, void* routed, void* stream, bool skip_gu) {
+    if (skip_gu) {
+        swiglu_down(nw, gate, up, out, n_ff, 2048, n_tok, stream);
+    } else {
+        shared_expert_multi_rows(n_tok, nw, gate, up, out, 2048, n_ff, stream);
+    }
     const dim3 grid(8 * n_tok, 2);
     scale_and_quantize<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(out, g, x, static_cast<Q81Fm*>(routed));
     const auto e = cudaGetLastError();

@@ -377,6 +377,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // Only the shared expert consumes the fast-math q8_1 image. Routed experts quantize separately.
     const bool paired_q8 = sh_pair && expanded && !sh_fork && !v_.batch_rec_ && n <= 3 && N == 2048 && NE == 256 &&
                            !v_.tile_layer(l) && cpu::expert_layout().fmt[(size_t) l].gu_act != cpu::kNativeActF32;
+    const bool fused_rp_gu = paired_q8 && route_planned && K == 8 && g.norm_topk && g.n_ff == 512 &&
+                             w_sg->native_type == kNativeI8Row && w_sg->native_data != nullptr &&
+                             w_su->native_type == kNativeI8Row && w_su->native_data != nullptr;
 #endif
     if (routed) {
     } else if (router_multi) {
@@ -406,6 +409,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
 #endif
                 pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
+#ifdef USE_MACA
+                if (fused_rp_gu)
+                    maca_router_plan_sh_gu(n, v_.logits_, v_.ids_, v_.w_, pa, w_sg->native_data, v_.sh_gate_,
+                                           w_su->native_data, v_.sh_up_, v_.xq_, cs);
+                else
+#endif
                 native_router_plan(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, g.norm_topk, pa, cs);
             } else {
                 native_router_multi(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, cs, g.norm_topk);
@@ -513,7 +522,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
 #ifdef USE_MACA
             if (paired_q8)
                 shared_expert_gated_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.sh_g_, v_.shared_, g.n_ff, xm,
-                                         v_.nat_xq_, sh_stream);
+                                         v_.nat_xq_, sh_stream, fused_rp_gu);
             else
 #endif
             if (sh_read)

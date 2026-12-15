@@ -23,6 +23,11 @@
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/maca/maca_compat.cuh"
 #include "basalt/kernels/pdl.hpp"
+#ifdef USE_MACA
+#include "basalt/kernels/q8_1_fm.cuh"
+#include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#endif
 #include "resident_plan.cuh"
 #include <cuda_runtime.h>
 #include <cfloat>
@@ -229,6 +234,144 @@ __global__ void route_plan_few(const float* __restrict__ logits, int32_t* __rest
         counts[2] = 0;
     }
 }
+#ifdef USE_MACA
+template <int REG, int KT, bool NORM>
+__device__ __forceinline__ void rp1_body(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                         float* __restrict__ weights, ResidentPlanArgs p) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int lane = (int) threadIdx.x;
+    const int expert = route_row<REG, KT, NORM>(logits, ids, weights, lane);
+    const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert ? p.res[expert] : -1;
+    if (basalt_ballot32(lane < KT && slot < 0) != 0u) {
+        if (lane == 0) {
+            p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
+            if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+    const long long capx = p.capx;
+    int32_t* counts = p.plan;
+    int32_t* start = p.plan + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
+    int32_t* start2 = p.plan + ptr_off + 4 * capx;
+    if (lane < KT) {
+        ptr[lane] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
+        start[lane] = lane;
+        dst[lane] = lane;
+        tok[lane] = 0;
+    }
+    if (lane == 0) {
+        start[KT] = KT;
+        start2[0] = KT;
+        counts[0] = KT;
+        counts[1] = KT;
+        counts[2] = 0;
+    }
+}
+
+template <int REG, int KT, bool NORM>
+__device__ __forceinline__ void rpfew_body(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                           float* __restrict__ weights, int n_tok, ResidentPlanArgs p) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int lane = (int) threadIdx.x, w = (int) threadIdx.y;
+    if (w < n_tok) route_row<REG, KT, NORM>(logits + (size_t) w * (REG * 32), ids + (size_t) w * KT, weights + (size_t) w * KT, lane);
+    __syncthreads();
+    if (w != 0) return;
+    const int n = n_tok * KT;
+    const int x = lane < n ? ids[lane] : -1;
+    const int32_t slot = lane < n && x >= 0 && x < p.n_expert ? p.res[x] : -1;
+    if (basalt_ballot32(lane < n && slot < 0) != 0u) {
+        if (lane == 0) {
+            p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
+            if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+    unsigned same = basalt_ballot32(lane < n);
+#pragma unroll
+    for (int bit = 0; bit < 10; ++bit) {
+        const unsigned set = basalt_ballot32((x >> bit) & 1);
+        same &= (x >> bit) & 1 ? set : ~set;
+    }
+    const int first = lane < n ? __ffs(same) - 1 : 32;
+    const bool is_first = lane < n && first == lane;
+    const unsigned firsts = basalt_ballot32(is_first);
+    int ent = 0;
+    for (int i = 0; i < 32; ++i) {
+        const int fi = basalt_shfl(first, i, 32);
+        ent += i < n && fi < first ? 1 : 0;
+    }
+    const long long capx = p.capx;
+    int32_t* counts = p.plan;
+    int32_t* start = p.plan + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
+    int32_t* start2 = p.plan + ptr_off + 4 * capx;
+    if (is_first) {
+        const int grp = __popc(firsts & ((1u << lane) - 1u));
+        ptr[grp] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
+        start[grp] = ent;
+    }
+    if (lane < n) {
+        const int at = ent + __popc(same & ((1u << lane) - 1u));
+        dst[at] = lane;
+        tok[at] = lane / KT;
+    }
+    if (lane == 0) {
+        const int groups = __popc(firsts);
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+    }
+}
+
+template <int T>
+__global__ void maca_route_plan_sh_gu_kernel(const float* l, int32_t* ids, float* weights, ResidentPlanArgs p,
+                                             I8RowMat gate, I8RowMat up, const Q81Fm* x) {
+    if (!blockIdx.x) {
+        if constexpr (T == 1) {
+            if (!threadIdx.y) rp1_body<8, 8, true>(l, ids, weights, p);
+        } else {
+            rpfew_body<8, 8, true>(l, ids, weights, T, p);
+        }
+        return;
+    }
+    const int id = ((blockIdx.x - 1) * blockDim.y + threadIdx.y) * 2 + threadIdx.x / 16;
+    const I8RowMat m = id >= 512 ? up : gate;
+    const int row = id % 512, lane = threadIdx.x % 16, b = lane / 2;
+    const auto* w = static_cast<const int8_t*>(m.w);
+    const float sc = reinterpret_cast<const float*>(w + 512 * 2048)[row];
+    float acc[T] = {};
+#pragma unroll
+    for (int i = 0; i < 64; i += 8) {
+        const auto a = reinterpret_cast<const int4*>(w + 2048 * row + 32 * (i + b))[lane % 2];
+#pragma unroll
+        for (int c = 0; c < T; ++c) {
+            const Q81Fm* xc = x + c * 64 + i;
+            const int* u = reinterpret_cast<const int*>(xc[b].qs) + 4 * (lane % 2);
+            int v = DP4A(a.x, u[0], DP4A(a.y, u[1], DP4A(a.z, u[2], DP4A(a.w, u[3], 0))));
+            v += basalt_shfl_xor(v, 1, 32);
+            acc[c] = fmaf(__low2float(xc[b & 3].ds), float(v), acc[c]);
+            acc[c] = fmaf(__low2float(xc[(b & 3) + 4].ds), float(basalt_shfl_xor(v, 8, 32)), acc[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < T; ++c) {
+        float v = __fadd_rn(acc[c], basalt_shfl_xor(acc[c], 2, 32));
+        v = __fadd_rn(v, basalt_shfl_xor(v, 4, 32));
+        if (!lane) m.y[c * 512 + row] = __fmul_rn(v, sc);
+    }
+}
+#endif
 // The residency-biased router: the weights are `route`'s, the selection ranks the resident experts' probabilities times
 // `boost`. One warp a token.  `logits` (the router kernel's output) is not __restrict__: nvcc may hoist a restrict
 // const pointer's loads (ld.global.nc) above pdl_wait.
@@ -407,6 +550,27 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+#ifdef USE_MACA
+void maca_router_plan_sh_gu(int n_tok, const float* logits, int32_t* ids, float* weights, const ResidentPlanArgs& plan,
+                            const void* gate_w, float* gate_y, const void* up_w, float* up_y, const void* q8_1,
+                            void* stream) {
+    if (!stream || n_tok < 1 || n_tok > 3 || !logits || !ids || !weights || !plan.plan || !plan.res ||
+        !gate_w || !gate_y || !up_w || !up_y || !q8_1)
+        throw std::invalid_argument("maca_router_plan_sh_gu: invalid arguments");
+    const I8RowMat gm{gate_w, gate_y, 512}, um{up_w, up_y, 512};
+    const int h = n_tok <= 2 ? 2 : 4;
+    const auto* x = static_cast<const Q81Fm*>(q8_1);
+    const auto cs = static_cast<cudaStream_t>(stream);
+    if (n_tok == 1)
+        maca_route_plan_sh_gu_kernel<1><<<1 + 512 / h, dim3(32, h), 0, cs>>>(logits, ids, weights, plan, gm, um, x);
+    else if (n_tok == 2)
+        maca_route_plan_sh_gu_kernel<2><<<1 + 512 / h, dim3(32, h), 0, cs>>>(logits, ids, weights, plan, gm, um, x);
+    else
+        maca_route_plan_sh_gu_kernel<3><<<1 + 512 / h, dim3(32, h), 0, cs>>>(logits, ids, weights, plan, gm, um, x);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+#endif
 void route_prior_top10(const float* logits, const ResidentTabs& held, float lambda, int32_t* ids, float* weights, int n_tok,
                        unsigned long long* counts, void* stream) {
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||

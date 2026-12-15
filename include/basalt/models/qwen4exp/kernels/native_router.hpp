@@ -35,6 +35,12 @@ struct ResidentPlanArgs {
 inline constexpr int kRoutePlanMax = 1024;
 void native_router_plan(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, int k, bool norm,
                         const ResidentPlanArgs& plan, void* stream);
+#ifdef USE_MACA
+/// Fused router+plan (block 0) and shared-expert gate/up i8row projections (blocks 1..) for 256/8/norm, 512x2048, T<=3.
+void maca_router_plan_sh_gu(int n_tok, const float* logits, int32_t* ids, float* weights, const ResidentPlanArgs& plan,
+                            const void* gate_w, float* gate_y, const void* up_w, float* up_y, const void* q8_1,
+                            void* stream);
+#endif
 /// Residency-biased routing (opt-in, changes the output): n_tok rows as native_router_multi, except that an
 /// expert a GPU holds (any table of `held` has a slot for it) is picked as if its probability were exp(lambda) times
 /// larger. Only the selection is biased: the weights are the router's own probabilities of the picked experts,

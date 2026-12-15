@@ -77,8 +77,10 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
                               void* join = nullptr);
 #ifdef USE_MACA
 /// 2048-wide rows. Consume nw.q8_1 and g, and independently quantize x into routed.
+/// When skip_gu is true, gate and up have already been written by maca_router_plan_sh_gu.
 void shared_expert_gated_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, const float* g,
-                              float* out, int64_t n_ff, const float* x, void* routed, void* stream);
+                              float* out, int64_t n_ff, const float* x, void* routed, void* stream,
+                              bool skip_gu = false);
 #endif
 
 /// The MoE block's final combination:

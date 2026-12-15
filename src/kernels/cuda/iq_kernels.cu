@@ -3973,7 +3973,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if (g_exp_phase != 2) {
 #ifdef USE_MACA
-    if (L.gu_type == 40 && L.gu_row == 2560) {
+    if (L.gu_type == 40 && L.gu_row == maca_unpacked_layout().gu_row) {
         if (gu_rows2_on() && cap_entries <= 16) {
             const dim3 g2(512 / GU_ROWS, (unsigned) gy);
             native_gu_rows2_kernel<kUnpackedGu, 128><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -4052,7 +4052,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     if (g_exp_phase == 1) return;
 #ifdef USE_MACA
-    if (L.gu_type == 40 && L.gu_row == 2560) {
+    if (L.gu_type == 40 && L.gu_row == maca_unpacked_layout().gu_row) {
         const dim3 g8(2048 / kDownSub8Rows, (unsigned) gy);
         native_down_sub8_kernel<kUnpackedDown, false, 32><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         check("native_expert_grouped/unpacked down");

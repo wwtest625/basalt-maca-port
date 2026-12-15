@@ -64,6 +64,9 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;   // host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;   // how many (for the device copy)
     int64_t blob = 0;
+#ifdef USE_MACA
+    int reserve_mib = 0;
+#endif
 };
 
 /// --profile: the GPU's idle time between a verify window and the draft round after it, and back (from globaltimer
@@ -654,6 +657,11 @@ private:
     bool device_plan_ = false;   // resident-only layers planned on the device
     uint32_t* skip_ = nullptr;   // per group, the ring whose plan the device built (0: the host's)
     unsigned long long* slot_off_d_ = nullptr;   // the slot offsets on the device
+#ifdef USE_MACA
+    uint8_t* unpacked_ = nullptr;
+    int32_t* unpacked_ids_ = nullptr;
+    bool init_unpacked(std::string& err);
+#endif
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;

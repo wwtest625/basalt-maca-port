@@ -353,6 +353,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // per token; every row's arithmetic is the single-token call's
     // the zero-doorbell graph's plan written by the router's own launch
     const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
+#ifdef USE_MACA
+    const bool expanded = v_.unpacked_ && v_.ar_on() && !dm;
+    const auto* res = expanded ? v_.unpacked_ids_ : v_.hits_.d_res;
+    const auto* cache = expanded ? v_.unpacked_ : v_.hits_.cache_base;
+    const auto* offsets = expanded ? nullptr : v_.slot_off_d_;
+    const auto stride = expanded ? (long long) maca_unpacked_layout().bytes : (long long) v_.hits_.blob;
+#endif
     // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
     // not where the shared expert's fused one-token kernel dots it
     const WeightRef* w_sg = v.get("ffn_gate_shexp.weight");
@@ -376,8 +383,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             }
             if (route_planned) {
                 ResidentPlanArgs pa;
+#ifdef USE_MACA
+                pa.res = res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
+                pa.cache_base = cache; pa.slot_off = offsets; pa.blob = stride;
+#else
                 pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
                 pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
+#endif
                 pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
                 native_router_plan(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, g.norm_topk, pa, cs);
             } else {
@@ -448,8 +460,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (!glue_on) dec_moe_route(ra, cs);
     } else if (route_planned) {
     } else if (v_.ar_on()) {
+#ifdef USE_MACA
+        resident_plan(v_.ids_, n * (int) K, (int) K, res + l * g.n_expert, (int) g.n_expert,
+                      cache, offsets, stride,
+#else
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
                       v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,
+#endif
                       v_.plan_, (long long) v_.max_t_ * K, nullptr, 0, cs,
                       v_.m_plan_err_);
     } else {

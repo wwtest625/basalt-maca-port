@@ -265,6 +265,65 @@ struct Setup {
     }
 };
 
+#ifdef USE_MACA
+void check_unpack(cudaStream_t s) {
+    std::mt19937 rng(20261215);
+    const auto U = k::maca_unpacked_layout();
+    const int8_t fp4[] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    int bad = 0;
+    for (int tokens : {1, 2, 4, 8}) {
+        Setup a(40, 40, 2048, 512, tokens, 8, 2, rng, s);
+        const auto packed = a.L;
+        auto* expanded = dalloc<uint8_t>(2 * U.bytes);
+        int32_t ids[] = {1, 0};
+        auto* slots = dalloc<int32_t>(2);
+        auto* offsets = dalloc<unsigned long long>(2);
+        const unsigned long long off[] = {0, a.slot};
+        ck(cudaMemcpy(offsets, off, sizeof off, cudaMemcpyHostToDevice), "offsets");
+        ck(cudaMemcpy(slots, ids, sizeof ids, cudaMemcpyHostToDevice), "slots");
+        k::maca_unpack_nvfp4(a.blobs, a.slot, tokens == 2 ? offsets : nullptr, slots, 2, expanded, s);
+        ck(cudaStreamSynchronize(s), "unpack");
+        ck(cudaMemcpy(ids, slots, sizeof ids, cudaMemcpyDeviceToHost), "identity");
+        bad += ids[0] != 0 || ids[1] != 1;
+        std::vector<uint8_t> src(packed.bytes), dst(U.bytes);
+        ck(cudaMemcpy(src.data(), a.blobs + a.slot, packed.bytes, cudaMemcpyDeviceToHost), "packed");
+        ck(cudaMemcpy(dst.data(), expanded, U.bytes, cudaMemcpyDeviceToHost), "expanded");
+        bad += std::memcmp(src.data() + packed.bytes - 16, dst.data() + U.bytes - 16, 16) != 0;
+        size_t p = 0, u = 0;
+        for (int r = 0; r < 3072; ++r) {
+            const int width = r < 1024 ? 2048 : 512;
+            for (int i = 0; i < width; i += 16) {
+                const uint8_t* b = src.data() + p + (i / 64) * 36;
+                const int part = (i / 16) % 4, v = b[part] & 127;
+                const float scale = v == 127 ? 0.f : v < 8 ? v / 1024.f : std::ldexp(1.f + (v & 7) / 8.f, (v >> 3) - 8);
+                bad += std::memcmp(dst.data() + u + width + i / 4, &scale, 4) != 0;
+                for (int j = 0; j < 16; ++j) {
+                    const int q = b[4 + part * 8 + j % 8];
+                    bad += dst[u + i + j] != (uint8_t) fp4[j < 8 ? q & 15 : q >> 4];
+                }
+            }
+            p += width / 64 * 36;
+            u += width + width / 4;
+        }
+        for (int n = 1; n <= tokens; ++n) {
+            std::vector<int32_t> tok(n + 1), dst_id(n + 1);
+            for (int i = 0; i <= n; ++i) { tok[i] = i % tokens; dst_id[i] = a.cap - 1 - i; }
+            a.plan_exact({1, 0}, {n, 1}, tok, dst_id, 1);
+            const auto expected = a.result(true, 0, 0, s);
+            const unsigned long long ptr[] = {(unsigned long long) expanded, (unsigned long long) (expanded + U.bytes)};
+            ck(cudaMemcpy(a.ptr, ptr, sizeof ptr, cudaMemcpyHostToDevice), "expanded ptr");
+            a.L = U;
+            bad += a.result(true, 0, 0xff, s) != expected;
+            a.L = packed;
+        }
+        cudaFree(offsets); cudaFree(slots); cudaFree(expanded);
+    }
+    k::native_grouped_set_v1(true);
+    std::printf("NVFP4 unpack 2048 x 512, T=1/2/4/8, CPU layout and grouped parity: %d failures\n", bad);
+    g_fail += bad;
+}
+#endif
+
 // the largest |got - ref| / |ref| over the floats both have finite (ref != 0), to tell rounding from a wrong result
 double max_rel(const std::vector<uint32_t>& ref, const std::vector<uint32_t>& got) {
     double m = 0;
@@ -439,7 +498,11 @@ cudaGraphExec_t make_graph(cudaStream_t s, Setup& S, const Layers& Ls, bool v1, 
     for (int l = 0; l < 48; ++l)
         k::native_expert_grouped(S.L, Ls.ptr[l], S.start, S.n, S.dst, S.tok, S.cap, S.cap, S.xq, S.scr, S.out, s, gy);
     ck(cudaStreamEndCapture(s, &g), "capture");
+#ifdef USE_MACA
+    ck(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "instantiate");
+#else
     ck(cudaGraphInstantiate(&ge, g, 0), "instantiate");
+#endif
     ck(cudaGraphDestroy(g), "graph");
     k::native_grouped_set_v1(false);
     return ge;
@@ -576,7 +639,11 @@ void bench_wide(cudaStream_t s, std::mt19937& rng, int R, int type, int phase) {
             k::native_expert_grouped(S.L, lptr[(size_t) (c % kLayers)], S.start, S.n, S.dst, S.tok, std::min(S.cap, S.n_blobs), S.cap, S.xq, S.scr,
                                      S.out, s);
         ck(cudaStreamEndCapture(s, &g), "capture");
+#ifdef USE_MACA
+        ck(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "instantiate");
+#else
         ck(cudaGraphInstantiate(&ge, g, 0), "instantiate");
+#endif
         ck(cudaGraphDestroy(g), "graph");
         k::native_grouped_set_v1(false);
         return ge;
@@ -717,7 +784,11 @@ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T
     ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
     for (int l = 0; l < NL; ++l) glue(l);
     ck(cudaStreamEndCapture(s, &g), "capture");
+#ifdef USE_MACA
+    ck(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "instantiate");
+#else
     ck(cudaGraphInstantiate(&ge, g, 0), "instantiate");
+#endif
     cudaEvent_t e0, e1;
     ck(cudaEventCreate(&e0), "event");
     ck(cudaEventCreate(&e1), "event");
@@ -739,6 +810,15 @@ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef USE_MACA
+    if (argc == 2 && std::string(argv[1]) == "--unpack") {
+        cudaStream_t s;
+        ck(cudaStreamCreate(&s), "stream");
+        check_unpack(s);
+        ck(cudaStreamDestroy(s), "destroy stream");
+        return g_fail ? 1 : 0;
+    }
+#endif
     bool do_bench = false, gu2 = false, do_glue = false, glue_one = false;
     int glue_t = 3, glue_pool = 22, wide = 0, wide_type = 40, wide_phase = 0;
     BenchOptions bo;
@@ -776,6 +856,9 @@ int main(int argc, char** argv) {
     }
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
+#ifdef USE_MACA
+    if (!do_glue && !wide) check_unpack(s);
+#endif
     std::mt19937 rng(316);
     if (wide > 0) {   // only the wide batch call: its bits against v1 and its timing
         bench_wide(s, rng, wide, wide_type, wide_phase);

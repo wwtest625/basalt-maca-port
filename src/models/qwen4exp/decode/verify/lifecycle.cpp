@@ -30,6 +30,10 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
+#ifdef USE_MACA
+#include <cstdlib>
+#include <cstring>
+#endif
 #include <string>
 
 namespace basalt::core {
@@ -113,6 +117,10 @@ Verifier::~Verifier() {
     if (link_st_) cudaFree(link_st_);
     if (skip_) cudaFree(skip_);
     if (slot_off_d_) cudaFree(slot_off_d_);
+#ifdef USE_MACA
+    if (unpacked_) cudaFree(unpacked_);
+    if (unpacked_ids_) cudaFree(unpacked_ids_);
+#endif
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
@@ -220,6 +228,54 @@ void Verifier::prepare_device() {
     basalt::kernels::wait_abort_init();
     basalt::kernels::mid_chain_init();
 }
+
+#ifdef USE_MACA
+bool Verifier::init_unpacked(std::string& err) {
+    using namespace basalt::kernels;
+    const char* opt = std::getenv("BASALT_MACA_UNPACK_NVFP4");
+    if ((opt && std::strcmp(opt, "1") != 0) || !all_resident_ || ar_forced_ || lb_ != 0 || le_ != g_->n_layers ||
+        peer_ || !xpeers_.empty() || !native_grouped_v1()) return true;
+    const auto& layout = cpu::expert_layout();
+    const auto packed = native_expert_layout(40, 40, 2048, 512);
+    if (!layout.native || layout.fmt.size() != (size_t) le_ || hits_.blob < (int64_t) packed.bytes ||
+        g_->n_expert <= 0 || le_ > 65535 / g_->n_expert) return true;
+    for (int64_t l = 0; l < le_; ++l) {
+        const auto& f = layout.fmt[(size_t) l];
+        if (layout.has_per_expert(l) || f.gu_type != 40 || f.up_type != 40 || f.d_type != 40 ||
+            f.n_embd != 2048 || f.n_ff != 512 || layout.blob_bytes(l) < packed.bytes) return true;
+    }
+    const int count = (int) (le_ * g_->n_expert);
+    for (int i = 0; i < count; ++i)
+        if (hits_.h_res[i] < 0 || hits_.h_res[i] >= hits_.n_slots) return true;
+    const size_t bytes = count * maca_unpacked_layout().bytes;
+    const size_t table = count * sizeof(int32_t);
+    size_t avail = 0, total = 0;
+    // Keep room for prompt buffers, graph instantiation and KV growth after verifier setup.
+    const size_t reserve = 8192 + (size_t) std::max(0, hits_.reserve_mib);
+    if (cudaMemGetInfo(&avail, &total) != cudaSuccess || avail < bytes + table + (reserve << 20) ||
+        cudaMalloc((void**) &unpacked_, bytes) != cudaSuccess ||
+        cudaMalloc((void**) &unpacked_ids_, table) != cudaSuccess) {
+        cudaGetLastError();
+        if (unpacked_) cudaFree(unpacked_);
+        unpacked_ = nullptr;
+        basalt::log::info("basalt verify", "NVFP4 unpack skipped: %zu MiB free, need %zu MiB plus %zu MiB reserve",
+                          avail >> 20, (bytes + table) >> 20, reserve);
+        return true;
+    }
+    cudaError_t rc = cudaMemcpyAsync(unpacked_ids_, hits_.h_res, table, cudaMemcpyHostToDevice, cs_);
+    if (rc == cudaSuccess) {
+        maca_unpack_nvfp4(hits_.cache_base, hits_.blob, slot_off_d_, unpacked_ids_, count, unpacked_, cs_);
+        rc = cudaGetLastError();
+    }
+    if (rc == cudaSuccess) rc = cudaStreamSynchronize(cs_);
+    if (rc != cudaSuccess) {
+        err = std::string("NVFP4 unpack failed: ") + cudaGetErrorString(rc);
+        return false;
+    }
+    basalt::log::info("basalt verify", "NVFP4 unpack: %d resident experts, %zu MiB int8 + FP32 scales", count, bytes >> 20);
+    return true;
+}
+#endif
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
@@ -443,6 +499,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; }
     }
     if (!dm_init(err)) return false;
+#ifdef USE_MACA
+    if (!init_unpacked(err)) return false;
+#endif
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) arena_b / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");

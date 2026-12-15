@@ -51,6 +51,9 @@ int QfnEngine::init_verify() {
     vh.blob = thits.blob;
     vh.slot_off = xcache.slot_offsets();   // the device plan's pointers
     vh.n_slots = xcache.slots();
+#ifdef USE_MACA
+    vh.reserve_mib = o.vram_reserve_mib;
+#endif
     if (!fixed_experts(vh, 0)) return 1;
 
     pair_snap = nullptr;

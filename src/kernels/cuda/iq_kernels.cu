@@ -754,15 +754,27 @@ __host__ __device__ inline int64_t down_k(int d_type, int64_t n_ff) { return d_t
 __device__ __forceinline__ const float* nvfp4_tail(const void* blob, const NativeExpertLayout& L) {
     return (const float*) ((const uint8_t*) blob + L.bytes - kNvfp4Tail);
 }
+#ifdef USE_MACA
+// Internal template tags only. The layout still describes NVFP4 to the shared activation code.
+constexpr int kUnpackedGu = -2048, kUnpackedDown = -512;
+template<> struct Fmt<kUnpackedGu> : Fmt<40> {};
+template<> struct Fmt<kUnpackedDown> : Fmt<40> {};
+#endif
 // The output scale of an expert's matrix m (0 gate, 1 up, 2 down): NVFP4's tail, 1 for the other formats.  The
 // decode-once kernels apply it as the per-entry ones do, one multiply of each finished dot, so the bits match.
 template<int T>
 __device__ __forceinline__ float expert_out_scale(unsigned long long blob, const NativeExpertLayout& L, int m) {
+#ifdef USE_MACA
+    if constexpr (T == kUnpackedGu || T == kUnpackedDown) return nvfp4_tail((const void*) blob, L)[m];
+#endif
     if constexpr (T == 40) return nvfp4_tail((const void*) blob, L)[m];
     else return 1.0f;
 }
 template<int T, int NC>
 __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
+#ifdef USE_MACA
+    if constexpr (T == kUnpackedGu || T == kUnpackedDown) tail_scale<40>(s, sc);
+#endif
     if constexpr (T == 40) {
 #pragma unroll
         for (int c = 0; c < NC; ++c) s[c] *= sc;
@@ -1469,6 +1481,19 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1 split; the per-expe
         return __low2float(y->ds) * r.d4 * (float) sumi;
     }
 };
+
+#ifdef USE_MACA
+template<int K> struct UnpackedNvfp4 : Split<40> {
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* row, int kbx, int iqs, const uint32_t* = nullptr) {
+        const int k = 4 * kbx + iqs;
+        const int4 q = static_cast<const int4*>(row)[k];
+        return {{make_int2(q.x, q.z), make_int2(q.y, q.w)}, static_cast<const float*>(row)[K / 4 + k]};
+    }
+};
+template<> struct Split<kUnpackedGu> : UnpackedNvfp4<2048> {};
+template<> struct Split<kUnpackedDown> : UnpackedNvfp4<512> {};
+#endif
 
 template<> inline constexpr bool kSplit<46> = true;
 template<> struct Split<46> {   // MXFP8: decode 8 E4M3 codes to fp32 once; apply matches vec_dot_mxfp8_q8_1 bit-for-bit
@@ -3502,6 +3527,52 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
 }  // namespace
 
 #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
+#ifdef USE_MACA
+NativeExpertLayout maca_unpacked_layout() {
+    auto L = native_expert_layout(40, 40, 2048, 512);
+    L.gu_row = L.up_row = 2048 + 128 * sizeof(float);
+    L.d_row = 512 + 32 * sizeof(float);
+    L.up_off = 512 * L.gu_row;
+    L.down_off = 2 * L.up_off;
+    L.bytes = L.down_off + 2048 * L.d_row + 32;  // pad before the tail for 32-byte slot alignment
+    return L;
+}
+
+namespace {
+// One block owns a row of an expert. Store the four DP4A operands in activation order.
+__global__ void unpack_nvfp4_rows(const uint8_t* packed, size_t stride, const unsigned long long* offsets,
+                                   const int32_t* slots, uint8_t* expanded, NativeExpertLayout L, NativeExpertLayout U) {
+    const int expert = blockIdx.y, slot = slots[expert];
+    const uint8_t* src = packed + (offsets ? offsets[slot] : slot * stride);
+    uint8_t* dst = expanded + expert * U.bytes;
+    const int r = blockIdx.x, k = threadIdx.x;
+    if (r == 0 && k < 4)
+        reinterpret_cast<float*>(dst + U.bytes - kNvfp4Tail)[k] = nvfp4_tail(src, L)[k];
+    const bool down = r >= 1024;
+    const int width = down ? 512 : 2048;
+    if (k >= width / 16) return;
+    src += down ? L.down_off + (r - 1024) * L.d_row : r * L.gu_row;
+    dst += down ? U.down_off + (r - 1024) * U.d_row : r * U.gu_row;
+    const auto w = Split<40>::load(src, k >> 2, k & 3);
+    reinterpret_cast<int4*>(dst)[k] = make_int4(w.v[0].x, w.v[1].x, w.v[0].y, w.v[1].y);
+    reinterpret_cast<float*>(dst + width)[k] = w.d4;
+}
+
+__global__ void unpack_identity(int32_t* slots, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) slots[i] = i;
+}
+}  // namespace
+
+void maca_unpack_nvfp4(const uint8_t* packed, size_t stride, const unsigned long long* offsets,
+                       int32_t* slots, int count, uint8_t* expanded, void* stream) {
+    const auto s = (cudaStream_t) stream;
+    unpack_nvfp4_rows<<<dim3(3072, count), 128, 0, s>>>(packed, stride, offsets, slots, expanded,
+                                                       native_expert_layout(40, 40, 2048, 512), maca_unpacked_layout());
+    // Route by immutable (layer, expert) index even if a prompt later reorders the packed cache.
+    unpack_identity<<<(count + 255) / 256, 256, 0, s>>>(slots, count);
+}
+#endif
 #include "nvfp4_grouped_mma.cuh"
 
 namespace {
@@ -3901,6 +3972,16 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if (g_exp_phase != 2) {
+#ifdef USE_MACA
+    if (L.gu_type == 40 && L.gu_row == 2560) {
+        if (gu_rows2_on() && cap_entries <= 16) {
+            const dim3 g2(512 / GU_ROWS, (unsigned) gy);
+            native_gu_rows2_kernel<kUnpackedGu, 128><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        } else {
+            native_gu_multi_kernel<kUnpackedGu, false, 128><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        }
+    } else
+#endif
     if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
             basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
@@ -3970,6 +4051,14 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+#ifdef USE_MACA
+    if (L.gu_type == 40 && L.gu_row == 2560) {
+        const dim3 g8(2048 / kDownSub8Rows, (unsigned) gy);
+        native_down_sub8_kernel<kUnpackedDown, false, 32><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        check("native_expert_grouped/unpacked down");
+        return;
+    }
+#endif
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     if (!v1 && !g_old_kernels && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {

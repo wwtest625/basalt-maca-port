@@ -73,6 +73,12 @@ struct NativeExpertLayout {
 /// `up_type`: the up rows' type (-1: gu_type).
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.0f,
                                         int up_type = -1);
+#ifdef USE_MACA
+// Private decode copy for fully resident NVFP4 2048 x 512 experts. Each row is codes then FP32 scales.
+NativeExpertLayout maca_unpacked_layout();
+void maca_unpack_nvfp4(const uint8_t* packed, size_t stride, const unsigned long long* offsets,
+                       int32_t* slots, int count, uint8_t* expanded, void* stream);
+#endif
 /// Whether `native_expert_grouped` has kernels for this gate/up and down type pair at these dimensions, and the
 /// prompt path's dequantizer takes both (checked for every layer at startup, before anything is allocated).  A layer
 /// whose up type differs (`up_type`, -1: the same) is covered only for the mixes the kernels are built for.

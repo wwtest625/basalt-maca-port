@@ -72,6 +72,9 @@ int decode(Context& context) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // the device plan's pointers
         vh.n_slots = xcache.slots();
+#ifdef USE_MACA
+        vh.reserve_mib = o.vram_reserve_mib;
+#endif
         ver.set_cpu_warm(drive.d.pool, drive.d.src);
         ver.set_route_tail_skip(o.route.tail_skip);
         ver.set_route_prior(o.route.prior);

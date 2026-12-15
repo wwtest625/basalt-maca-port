@@ -159,6 +159,12 @@ int cpu_parity(const char* name, int64_t T, int64_t K, const std::vector<int64_t
     for (int64_t t = std::max<int64_t>(0, T - 128); t < T; t += 7) toks.push_back(t);
     toks.push_back(T - 1);
     for (int i = 0; i < 16; ++i) toks.push_back((int64_t) (rng() % (uint32_t) T));
+#ifdef USE_MACA
+    if (T <= 4) {
+        toks.clear();
+        for (int64_t t = 0; t < T; ++t) toks.push_back(t);
+    }
+#endif
     std::vector<int8_t> a((size_t) (T * K));
     random_codes(a, rng);
     std::vector<float> as((size_t) T);
@@ -398,6 +404,17 @@ int run_bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef USE_MACA
+    if (argc == 2 && std::strcmp(argv[1], "--head") == 0) {
+        int n = 0;
+        if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
+        std::mt19937 rng(5);
+        int failures = 0;
+        for (int t = 1; t <= 4; ++t)
+            failures += cpu_parity("head", t, 2048, {248320}, 0, 0, nullptr, 0, {}, rng);
+        return failures ? 1 : 0;
+    }
+#endif
     int stress = 100;
     bool bench = false, stress_given = false, bad_args = false;
     for (int i = 1; i < argc; ++i) {

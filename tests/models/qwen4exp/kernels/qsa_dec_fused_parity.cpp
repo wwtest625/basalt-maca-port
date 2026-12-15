@@ -2,6 +2,7 @@
 // window ran, including rotated Q4_0 or NVFP4 or INT8 appends with a host copy. Checks bitwise parity for windows of
 // 1..8 rows at every block phase, with and without a rotary offset, then measures the separate and fused stages.
 //   qsa_dec_fused_parity [iters] [split] [q4] [fp4]   (fp4: NVFP4 blocks instead of Q4_0; needs q4)
+//   qsa_dec_fused_parity [iters] [split] 0 0 --fp16   (MACA, Qwen4 A3B)
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
@@ -12,6 +13,9 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
+#ifdef USE_MACA
+#include "basalt/models/qwen4exp/shape.hpp"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -52,6 +56,9 @@ template <typename T> void cpy(T* dst, const T* src, size_t n) { ck(cudaMemcpy(d
 
 // one QSA layer's cache and indexer state, twice (reference, fused)
 struct State {
+#ifdef USE_MACA
+    uint16_t *kp, *vp, *hkp, *hvp;
+#endif
     int8_t *kq, *vq, *hkq, *hvq;
     uint8_t *k4, *v4, *hk4, *hv4;
     uint16_t *ks, *vs, *hks, *hvs;
@@ -69,7 +76,20 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "fp4 needs q4\n");
         return 2;
     }
+#ifdef USE_MACA
+    const bool fp16 = argc > 5 && std::strcmp(argv[5], "--fp16") == 0;
+    if (fp16 && q4) {
+        std::fprintf(stderr, "fp16 needs q4 disabled\n");
+        return 2;
+    }
+    if (fp16) {
+        basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
+    }
+    k::QsaShapes s = k::qsa_real_shapes();
+    if (fp16) s.n_head = 16;
+#else
     const k::QsaShapes s = k::qsa_real_shapes();
+#endif
     const int NKV = (int) s.n_head_kv, HD = (int) s.head_dim, NH = (int) s.n_head, IQ = (int) s.idx_n_head,
               ID = (int) s.idx_dim, P = (int) s.page_size;
     const int max_cells = 4096, pages = max_cells / P, MT = 8;
@@ -85,6 +105,12 @@ int main(int argc, char** argv) {
     up(d_table, table);
     State st[2]{};
     for (State& x : st) {
+#ifdef USE_MACA
+        if (fp16) {
+            x.kp = dalloc<uint16_t>(rows * HD); x.vp = dalloc<uint16_t>(rows * HD);
+            x.hkp = dalloc<uint16_t>(rows * HD); x.hvp = dalloc<uint16_t>(rows * HD);
+        } else
+#endif
         if (q4) {
             const size_t bytes = rows * k::kv_q4_bytes_per_head(HD);
             x.k4 = dalloc<uint8_t>(bytes); x.v4 = dalloc<uint8_t>(bytes);
@@ -124,6 +150,10 @@ int main(int argc, char** argv) {
         const int32_t* pos_k = pos + MT * NH;
         const int32_t* pos_i = pos + MT * (NH + NKV);
         k::KvHostPools hp;
+#ifdef USE_MACA
+        if (fp16) { hp.k_pool = x.hkp; hp.v_pool = x.hvp; }
+        else
+#endif
         if (q4) { hp.k_q4 = x.hk4; hp.v_q4 = x.hv4; }
         else { hp.k_q = x.hkq; hp.v_q = x.hvq; hp.k_scale = x.hks; hp.v_scale = x.hvs; }
         if (which == 0) {
@@ -140,7 +170,15 @@ int main(int argc, char** argv) {
                 for (int t = 0; t < n; ++t)
                     k::kv_append_q4_step(x.k4, x.v4, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
                                          vrot + t * NKV * HD, s, cs, &hp, fp4);
-            } else {
+            }
+#ifdef USE_MACA
+            else if (fp16) {
+                for (int t = 0; t < n; ++t)
+                    k::kv_append_step(x.kp, x.vp, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
+                                      vcur + t * NKV * HD, s, cs, &hp);
+            }
+#endif
+            else {
                 for (int t = 0; t < n; ++t)
                     k::kv_append_q8_step(x.kq, x.vq, x.ks, x.vs, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
                                          vcur + t * NKV * HD, s, cs, &hp);
@@ -165,6 +203,9 @@ int main(int argc, char** argv) {
         } else {
             k::QsaDecKvPost a;
             a.kcur = kc; a.vcur = vcur; a.pos_k = pos_k; a.k_norm = knorm; a.steps = steps;
+#ifdef USE_MACA
+            a.k_pool = x.kp; a.v_pool = x.vp;
+#endif
             a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = d_table; a.host = hp;
             a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = fp4;
             a.idx_raw = raw; a.idx_k_norm = iknorm; a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.pooled_stride = (int) ID;
@@ -210,6 +251,16 @@ int main(int argc, char** argv) {
                 run(w, n, q4 && p == 0 && w == 0);
             }
             ck(cudaStreamSynchronize(cs), "sync");
+#ifdef USE_MACA
+            if (fp16) {
+                auto differs = [&](float* const* buf, size_t count) {
+                    const auto a = down(buf[0], count), b = down(buf[1], count);
+                    return ndiff(a.data(), b.data(), count) != 0;
+                };
+                bad_windows += differs(kcur, (size_t) n * NKV * HD) || differs(qcur, (size_t) n * NH * HD) ||
+                               differs(qidx, (size_t) n * IQ * ID);
+            }
+#endif
             if (q4) {
                 const auto k0 = down(kcur[0], (size_t) n * NKV * HD), k1 = down(kcur[1], k0.size());
                 const auto q0 = down(qcur[0], (size_t) n * NH * HD), q1 = down(qcur[1], q0.size());
@@ -246,12 +297,20 @@ int main(int argc, char** argv) {
         if (d) std::printf("  %s: %zu differ\n", what, d);
         bad += d;
     };
-    cmp("windows with different rotated K or Q", bad_windows);
+    cmp("windows with different K, Q or Q index", bad_windows);
     {
         auto compare_pool = [&](const char* name, const auto* a, const auto* b, size_t count) {
             const auto aa = down(a, count), bb = down(b, count);
             cmp(name, ndiff(aa.data(), bb.data(), count));
         };
+#ifdef USE_MACA
+        if (fp16) {
+            compare_pool("FP16 K", st[0].kp, st[1].kp, rows * HD);
+            compare_pool("FP16 V", st[0].vp, st[1].vp, rows * HD);
+            compare_pool("host FP16 K", st[0].hkp, st[1].hkp, rows * HD);
+            compare_pool("host FP16 V", st[0].hvp, st[1].hvp, rows * HD);
+        } else
+#endif
         if (q4) {
             const size_t bytes = rows * k::kv_q4_bytes_per_head(HD);
             compare_pool("packed K", st[0].k4, st[1].k4, bytes);
@@ -286,7 +345,11 @@ int main(int argc, char** argv) {
         cmp("q_idx (last window)", ndiff(af.data(), bf.data(), af.size()));
     }
     if (bad) ++g_fail;
-    std::printf("%s: %d windows, %lld cells: %s\n", !q4 ? "int8" : (fp4 ? "NVFP4" : "Q4_0"), windows, (long long) p,
+    const char* format = !q4 ? "int8" : (fp4 ? "NVFP4" : "Q4_0");
+#ifdef USE_MACA
+    if (fp16) format = "fp16";
+#endif
+    std::printf("%s: %d windows, %lld cells: %s\n", format, windows, (long long) p,
                 bad ? "FAIL" : "bitwise");
     // microbench: a window of n rows at a block-completing position
     for (int n : {1, 2, 3, 4, 8}) {
@@ -305,6 +368,13 @@ int main(int argc, char** argv) {
         }
         // Main input/output rows and both packed pools. Ignore indexer metadata and cached norm weights.
         const size_t row_bytes = NKV * HD * 4 * 3 + ID * 4 + NH * HD * 4 * 2 + IQ * ID * 4 * 2;
+#ifdef USE_MACA
+        if (fp16) {
+            std::printf("n %d: separate kernels %7.2f us | fused %6.2f us | %.2fx\n", n, 1e3 * ms[0] / iters,
+                        1e3 * ms[1] / iters, ms[0] / ms[1]);
+            continue;
+        }
+#endif
         const size_t pool_bytes = q4 ? 4 * NKV * k::kv_q4_bytes_per_head(HD)
                                      : 4 * NKV * (HD + HD / k::KV_Q8_GROUP * sizeof(uint16_t));
         const double bytes = (double) n * (row_bytes + pool_bytes);

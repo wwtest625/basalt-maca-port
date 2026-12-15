@@ -18,6 +18,10 @@
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#ifdef USE_MACA
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -524,6 +528,64 @@ int main(int argc, char** argv) {
         }
     }
 
+#ifdef USE_MACA
+    {
+        namespace k = basalt::kernels;
+        constexpr int width = 2048, ff = 512, tokens = 3;
+        std::mt19937 gen(487);
+        cudaStream_t stream;
+        check(cudaStreamCreate(&stream), "shared stream");
+        auto weights = [&](int rows, int cols) {
+            std::vector<uint8_t> w(rows * (cols + 4));
+            for (int i = 0; i < rows * cols; ++i) w[i] = uint8_t(gen());
+            for (int i = 0; i < rows; ++i) {
+                const float scale = (1 + gen() % 10) * 0.0001f;
+                std::memcpy(w.data() + rows * cols + i * 4, &scale, 4);
+            }
+            uint8_t* p;
+            check(cudaMalloc(&p, w.size()), "shared weights");
+            check(cudaMemcpy(p, w.data(), w.size(), cudaMemcpyHostToDevice), "copy weights");
+            return p;
+        };
+        auto* wg = weights(ff, width);
+        auto* wu = weights(ff, width);
+        auto* wd = weights(width, ff);
+        const size_t bytes = k::native_q8_1_bytes(width, tokens);
+        uint8_t* q;
+        float* data;
+        check(cudaMalloc(&q, 3 * bytes), "shared quant");
+        check(cudaMalloc(&data, tokens * (3 * width + 2 * ff + 1) * sizeof(float)), "shared buffers");
+        float *gate = data + tokens * width, *up = gate + tokens * ff, *g = up + tokens * ff;
+        float *y = g + tokens, *ref = y + tokens * width;
+        const k::NativeSharedWeights nw{k::kNativeI8Row, k::kNativeI8Row, k::kNativeI8Row, wg, wu, wd, q};
+        const float gates[] = {-4.5f, 0.0f, 2.75f};
+        check(cudaMemcpy(g, gates, sizeof gates, cudaMemcpyHostToDevice), "shared gates");
+        std::vector<float> input(tokens * width), a(input.size()), b(input.size());
+        std::vector<uint8_t> qa(bytes), qb(bytes);
+        for (int t : {1, 2, 3}) {
+            for (int i = 0; i < t * width; ++i) {
+                // Half-integer boundaries expose accidental reuse of the fast-math codes.
+                input[i] = i < 32 ? 0.0f : i % 32 == 0 ? 1.0f : (int(gen() % 254) - 126.5f) / 127.0f;
+            }
+            const size_t n = k::native_q8_1_bytes(width, t), size = t * width * sizeof(float);
+            check(cudaMemcpy(data, input.data(), size, cudaMemcpyHostToDevice), "shared input");
+            k::shared_expert_multi(t, data, nw, nullptr, gate, up, g, ref, width, ff, stream);
+            k::quantize_q8_1_rows(data, t, width, q + bytes, stream);
+            k::native_quantize_q8_1(data, q, width, t, stream);
+            k::shared_expert_gated_rows(t, nw, gate, up, g, y, ff, data, q + 2 * bytes, stream);
+            check(cudaStreamSynchronize(stream), "shared sync");
+            check(cudaMemcpy(a.data(), ref, size, cudaMemcpyDeviceToHost), "shared ref");
+            check(cudaMemcpy(b.data(), y, size, cudaMemcpyDeviceToHost), "shared result");
+            check(cudaMemcpy(qa.data(), q + bytes, n, cudaMemcpyDeviceToHost), "routed ref");
+            check(cudaMemcpy(qb.data(), q + 2 * bytes, n, cudaMemcpyDeviceToHost), "routed result");
+            const bool ok = !std::memcmp(a.data(), b.data(), size) && !std::memcmp(qa.data(), qb.data(), n);
+            std::printf("shared scale and routed q8_1 T=%d %s\n", t, ok ? "ok" : "FAIL");
+            if (!ok) ++bad;
+        }
+        cudaFree(q); cudaFree(data); cudaFree(wg); cudaFree(wu); cudaFree(wd);
+        cudaStreamDestroy(stream);
+    }
+#endif
     std::printf("\nshared_expert: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("shared_expert_parity OK\n");

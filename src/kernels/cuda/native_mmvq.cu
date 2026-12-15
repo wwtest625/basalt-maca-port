@@ -2845,6 +2845,103 @@ struct I8Mats {
     int end[3];   // a matrix's last block + 1, cumulative
 };
 #ifdef USE_MACA
+// Four chains per row. Only integer dot products can be split before applying the activation scale.
+template<int NC, int Lanes, int Unroll>
+__device__ __forceinline__ void maca_i8row_dot(const int8_t* w, const Q81Block* x, float* y, int rows, int nb, int row) {
+    const int lane = threadIdx.x % Lanes;
+    constexpr int parts = Lanes == 4 ? 1 : 2;
+    constexpr int groups = Lanes / parts;
+    const int b = lane / parts;
+    const int offset = (lane % parts) * 4;
+    const int8_t* wr = w + size_t(row) * nb * 32;
+    const float sc = reinterpret_cast<const float*>(w + size_t(rows) * nb * 32)[row];
+    float acc[NC] = {};
+    pdl_launch_dependents();
+    pdl_wait();
+#pragma unroll Unroll
+    for (int i = 0; i < nb; i += groups) {
+        const auto* wp = reinterpret_cast<const int4*>(wr + (i + b) * 32) + lane % parts;
+        const int4 a = wp[0];
+        int4 d;
+        if constexpr (parts == 1) d = wp[1];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81Block* xc = x + c * nb + i;
+            const int* u = reinterpret_cast<const int*>(xc[b].qs) + offset;
+            int v = DP4A(a.x, u[0], DP4A(a.y, u[1], DP4A(a.z, u[2], DP4A(a.w, u[3], 0))));
+            if constexpr (parts == 1) v += DP4A(d.x, u[4], DP4A(d.y, u[5], DP4A(d.z, u[6], DP4A(d.w, u[7], 0))));
+            else v += basalt_shfl_xor(v, 1, 32);
+            // The first four groups gather blocks in increasing order, four apart. XOR stays within the row.
+#pragma unroll
+            for (int j = 0; j < groups; j += 4) {
+                const float dx = __low2float(xc[(b & 3) + j].ds);
+                acc[c] = fmaf(dx, float(j ? basalt_shfl_xor(v, j * parts, 32) : v), acc[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float sum = __fadd_rn(acc[c], basalt_shfl_xor(acc[c], parts, 32));
+        const float v = __fadd_rn(sum, basalt_shfl_xor(sum, 2 * parts, 32));
+        if (lane == 0) y[size_t(c) * rows + row] = __fmul_rn(v, sc);
+    }
+}
+
+template<int NC, int Lanes>
+__global__ void __launch_bounds__(128) maca_i8row(const int8_t* w, const Q81Block* x, float* y, int rows, int nb) {
+    maca_i8row_dot<NC, Lanes, 4>(w, x, y, rows, nb, (blockIdx.x * blockDim.x + threadIdx.x) / Lanes);
+}
+
+// A pair shares one activation. Each matrix keeps its own scale base and output stride.
+template<int NC, int Lanes>
+__global__ void maca_i8row_pair(I8RowMat first, I8RowMat second, const Q81Block* x) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / Lanes;
+    const bool high = row >= first.n_out;
+    const auto m = high ? second : first;
+    maca_i8row_dot<NC, Lanes, 16>(static_cast<const int8_t*>(m.w), x, m.y, m.n_out, 64, high ? row - first.n_out : row);
+}
+
+// Reuse each quantized SwiGLU tile across 64 output rows. Only the rounded
+// scale is consumed by i8row, so the quantized bytes can stay 16-byte aligned.
+template<int NC>
+__global__ void maca_i8row_swiglu_512(const float* gate, const float* up, const int8_t* w, float* y) {
+    __shared__ __align__(16) int8_t q[NC][512];
+    __shared__ float scale[NC][16];
+    const int t = threadIdx.x, lane = t & 7, row = blockIdx.x * 64 + t / 8;
+    int4 weights[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) weights[i] = reinterpret_cast<const int4*>(w)[row * 32 + i * 8 + lane];
+    pdl_launch_dependents();
+    pdl_wait();
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const int i = c * 512 + t;
+        const float gi = gate[i];
+        const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
+        const float amax = warp_max(fabsf(xi));
+        const float d = q8_1_finite(amax / 127.0f);
+        q[c][t] = q8_1_quant(xi, d, amax);
+        if ((t & 31) == 0) scale[c][t / 32] = __half2float(__float2half(d));
+    }
+    __syncthreads();
+    const float sc = reinterpret_cast<const float*>(w + 2048 * 512)[row];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int4 x = reinterpret_cast<const int4*>(q[c])[i * 8 + lane];
+            const int4 a = weights[i];
+            int v = DP4A(a.x, x.x, DP4A(a.y, x.y, DP4A(a.z, x.z, DP4A(a.w, x.w, 0))));
+            v += basalt_shfl_xor(v, 1, 32);
+            acc = fmaf(scale[c][i * 4 + lane / 2], float(v), acc);
+        }
+        const float sum = __fadd_rn(acc, basalt_shfl_xor(acc, 2, 32));
+        const float dot = __fadd_rn(sum, basalt_shfl_xor(sum, 4, 32));
+        if (lane == 0) y[c * 2048 + row] = __fmul_rn(dot, sc);
+    }
+}
+
 __device__ __forceinline__ uint4 i8_stream16(const void* p) {
     // TODO(MACA-ACCURACY): non-caching load hint not available on MACA; plain __ldg is equivalent for values.
     return *reinterpret_cast<const uint4*>(p);
@@ -3160,6 +3257,48 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     }
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+#ifdef USE_MACA
+    const int rows = m.n_out[0];
+    if (n == 2 && n_in == 2048 && ncols <= 3 &&
+        ((rows == 8192 && m.n_out[1] == 4096) || (rows == 512 && m.n_out[1] == 512))) {
+        auto run = [&](auto l) {
+            constexpr int L = decltype(l)::value;
+            const dim3 grid(unsigned((rows + m.n_out[1]) / (64 / L)));
+            switch (ncols) {
+            case 1: launch_pdl(maca_i8row_pair<1, L>, grid, dim3(64), 0, s, mats[0], mats[1], x); break;
+            case 2: launch_pdl(maca_i8row_pair<2, L>, grid, dim3(64), 0, s, mats[0], mats[1], x); break;
+            case 3: launch_pdl(maca_i8row_pair<3, L>, grid, dim3(64), 0, s, mats[0], mats[1], x); break;
+            }
+        };
+        if (rows == 512) run(std::integral_constant<int, 16>{});
+        else run(std::integral_constant<int, 4>{});
+        launch_check();
+        return;
+    }
+    // Small grids need more lanes per row. Four columns only pay off with enough independent rows.
+    if (n == 1 && (n_in == 2048 || n_in == 4096) && rows >= 512 && rows % 16 == 0 &&
+        (ncols <= 3 || (ncols == 4 && rows >= 4096 && n_in == 2048))) {
+        constexpr int threads = 64;
+        auto launch = [&](auto l, auto c) {
+            constexpr int L = decltype(l)::value, C = decltype(c)::value;
+            launch_pdl(maca_i8row<C, L>, dim3(unsigned(rows / (threads / L))), dim3(threads), 0, s,
+                       m.w[0], x, m.y[0], rows, n_in / 32);
+        };
+        auto run = [&](auto l) {
+            switch (ncols) {
+            case 1: launch(l, std::integral_constant<int, 1>{}); break;
+            case 2: launch(l, std::integral_constant<int, 2>{}); break;
+            case 3: launch(l, std::integral_constant<int, 3>{}); break;
+            case 4: launch(l, std::integral_constant<int, 4>{}); break;
+            }
+        };
+        if (rows < 2048) run(std::integral_constant<int, 16>{});
+        else if ((ncols == 1 && rows >= 4096) || (ncols == 2 && rows >= 8192)) run(std::integral_constant<int, 4>{});
+        else run(std::integral_constant<int, 8>{});
+        launch_check();
+        return;
+    }
+#endif
     switch (ncols) {
     case 1: launch_pdl(native_i8row_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
     case 2: launch_pdl(native_i8row_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
@@ -3200,6 +3339,18 @@ void native_i8row_swiglu_down(const float* gate, const float* up, const void* we
     }
     const auto s = static_cast<cudaStream_t>(stream);
     const size_t smem = std::size_t(ncols) * (n_in / 32) * sizeof(Q81Block);
+#ifdef USE_MACA
+    if (n_in == 512 && n_out == 2048) {
+        const auto* w = static_cast<const int8_t*>(weights);
+        switch (ncols) {
+        case 1: launch_pdl(maca_i8row_swiglu_512<1>, dim3(32), dim3(512), 0, s, gate, up, w, y); break;
+        case 2: launch_pdl(maca_i8row_swiglu_512<2>, dim3(32), dim3(512), 0, s, gate, up, w, y); break;
+        case 3: launch_pdl(maca_i8row_swiglu_512<3>, dim3(32), dim3(512), 0, s, gate, up, w, y); break;
+        }
+        launch_check();
+        return;
+    }
+#endif
     switch (ncols) {
     case 1: launch_pdl(native_i8row_gemv_kernel<1, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
     case 2: launch_pdl(native_i8row_gemv_kernel<2, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;

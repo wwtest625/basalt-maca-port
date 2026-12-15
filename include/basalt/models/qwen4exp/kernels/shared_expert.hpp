@@ -75,6 +75,11 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
 void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
                               int64_t n_embd, int64_t n_ff, void* stream, void* stream2 = nullptr,
                               void* join = nullptr);
+#ifdef USE_MACA
+/// 2048-wide rows. Consume nw.q8_1 and g, and independently quantize x into routed.
+void shared_expert_gated_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, const float* g,
+                              float* out, int64_t n_ff, const float* x, void* routed, void* stream);
+#endif
 
 /// The MoE block's final combination:
 ///

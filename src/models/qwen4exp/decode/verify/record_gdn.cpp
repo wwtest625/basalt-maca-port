@@ -85,8 +85,15 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     // segment from its own state, and a segment holds at most kVerifySegMaxT rows, so a batch window of any width takes
     // it: the unfused chain rounds a row differently, and a slot's tokens would depend on how many rows the other slots
     // put in the window
+#ifdef USE_MACA
+    // Single-session QKV and Z consume the same quantized input. Keep segmented batches on their existing path.
+    const bool pair_ok = !v_.batch_rec_ && n <= 3 && N == 2048 && C == 8192 && ZV == 4096 &&
+                         wqkv->native_type == kNativeI8Row && wg->native_type == kNativeI8Row &&
+                         ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
+#else
     const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
+#endif
     const int gdnf = ((!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) && (v_.batch_rec_ || n <= kVerifySegMaxT))
                          ? dec_gdnf_mode() : 0;
     auto rec = [&](const DecRecArgs& ra) {
@@ -110,8 +117,13 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     if (gdnf && pair_ok) {
         {
             PdlScope pp(pdl);   // after the hc read or the q8_1 kernel
+#ifdef USE_MACA
+            const I8RowMat mats[] = {{wqkv->native_data, qkv, (int) C}, {wg->native_data, v_.z_, (int) ZV}};
+            native_i8row_mmvq_multi(mats, 2, v_.xq_, (int) N, n, cs);
+#else
             kernels::dense_tc_pair(wqkv->native_type, wqkv->native_data, qkv, (int) C,
                                    wg->native_type, wg->native_data, v_.z_, (int) ZV, v_.xq_, (int) N, n, cs);
+#endif
         }
         for (int i = 2; i <= 5; ++i) stamp(l, i);
         DecRecArgs ra;

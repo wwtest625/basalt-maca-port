@@ -73,4 +73,11 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
                               const uint16_t* w1, float* y1, int64_t ldy1, int64_t n1, int64_t n_in, int n_tok,
                               void* stream);
 
+#ifdef USE_MACA
+/// Contiguous 2048-wide rows, 256 logits and one gate per token (T=1..3).
+/// Also writes native_quantize_q8_1's image of x for the shared expert.
+void maca_bf16_pair_q8(const float* x, const uint16_t* w, float* logits, const uint16_t* gate, float* g,
+                       void* q8, int tokens, void* stream);
+#endif
+
 }  // namespace basalt::kernels

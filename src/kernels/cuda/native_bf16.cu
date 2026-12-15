@@ -1,6 +1,9 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#ifdef USE_MACA
+#include "basalt/kernels/q8_1_fm.cuh"
+#endif
 
 #include <cuda_runtime.h>
 #include "basalt/maca/maca_compat.cuh"
@@ -337,6 +340,51 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
     }
 }
 
+#ifdef USE_MACA
+// One row per block, with the same four pairs per lane as the 256-thread MMVF.
+// Independent blocks at the end of the grid quantize x in the same launch.
+template<int T>
+__global__ void maca_pair_q8_kernel(const float* x, const uint16_t* w, float* logits, const uint16_t* gate,
+                                     float* g, Q81Fm* q8) {
+    const int row = blockIdx.x, t = threadIdx.x, lane = t & 31;
+    pdl_wait();
+    if (row >= 257) {
+        const int i = (row - 257) * 256 + t;
+        q8_1_store_fm(x[i], q8, i / 32, lane);
+        return;
+    }
+    const auto* wr = reinterpret_cast<const uint32_t*>(row == 256 ? gate : w + row * 2048);
+    float acc[T] = {};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int pair = t + j * 256;
+        const uint32_t word = wr[pair];
+        const float a = f32_from_bf16(uint16_t(word)), b = f32_from_bf16(uint16_t(word >> 16));
+#pragma unroll
+        for (int c = 0; c < T; ++c) {
+            const float2 v = reinterpret_cast<const float2*>(x + c * 2048)[pair];
+            acc[c] = __fmaf_rn(a, v.x, acc[c]);
+            acc[c] = __fmaf_rn(b, v.y, acc[c]);
+        }
+    }
+    __shared__ float partial[T][8];
+#pragma unroll
+    for (int c = 0; c < T; ++c) {
+        const float v = mmvf_warp_sum(acc[c]);
+        if (lane == 0) partial[c][t / 32] = v;
+    }
+    __syncthreads();
+    if (t < T) {
+        float p[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) p[i] = partial[t][i] + 0.0f;
+        const float z = ((p[0] + p[4]) + (p[2] + p[6])) + ((p[1] + p[5]) + (p[3] + p[7]));
+        if (row == 256) g[t] = z;
+        else logits[t * 256 + row] = z;
+    }
+}
+#endif
+
 int sm_count() {
     static int sms[64] = {};
     int dev = 0;
@@ -351,6 +399,26 @@ int sm_count() {
 }
 
 }  // namespace
+
+#ifdef USE_MACA
+void maca_bf16_pair_q8(const float* x, const uint16_t* w, float* logits, const uint16_t* gate, float* g,
+                       void* q8, int tokens, void* stream) {
+    if (!x || !w || !logits || !gate || !g || !q8 || (uintptr_t(x) & 7u) ||
+        ((uintptr_t(w) | uintptr_t(gate) | uintptr_t(q8) | uintptr_t(logits) | uintptr_t(g)) & 3u))
+        throw std::invalid_argument("maca_bf16_pair_q8: invalid or misaligned buffers");
+    if (tokens < 1 || tokens > 3) throw std::invalid_argument("maca_bf16_pair_q8: expected 1..3 tokens");
+    const dim3 grid(257 + 8 * tokens), block(256);
+    const auto st = static_cast<cudaStream_t>(stream);
+    auto* q = static_cast<Q81Fm*>(q8);
+    switch (tokens) {
+    case 1: launch_pdl(maca_pair_q8_kernel<1>, grid, block, 0, st, x, w, logits, gate, g, q); break;
+    case 2: launch_pdl(maca_pair_q8_kernel<2>, grid, block, 0, st, x, w, logits, gate, g, q); break;
+    case 3: launch_pdl(maca_pair_q8_kernel<3>, grid, block, 0, st, x, w, logits, gate, g, q); break;
+    }
+    const auto err = cudaGetLastError();
+    if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+}
+#endif
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {

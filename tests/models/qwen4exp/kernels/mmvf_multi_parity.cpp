@@ -3,6 +3,9 @@
 // window reaches; the widest windows' time per launch is printed.
 //   mmvf_multi_parity [iters]
 #include "basalt/kernels/bf16_gemv.hpp"
+#ifdef USE_MACA
+#include "basalt/kernels/native_mmvq.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -57,6 +60,29 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "up x");
             for (int t = 0; t < max_tok; ++t) k::bf16_gemv_fp32_mmvf(dx + (size_t) t * n_in, dw, dref + (size_t) t * n_out, n_in, n_out, nullptr);
             const std::vector<float> ref = down(dref, (size_t) max_tok * n_out);
+#ifdef USE_MACA
+            if (n_in == 2048 && n_out == 257) {
+                cudaStream_t st;
+                ck(cudaStreamCreate(&st), "router stream");
+                const size_t bytes = k::native_q8_1_bytes(n_in, 3);
+                auto* q = dalloc<uint8_t>(bytes);
+                auto* qref = dalloc<uint8_t>(bytes);
+                k::native_quantize_q8_1(dx, qref, n_in, 3, st);
+                for (int t : {1, 2, 3}) {
+                    ck(cudaMemsetAsync(q, 0xff, bytes, st), "router clear q8");
+                    ck(cudaMemsetAsync(dy, 0xff, t * 257 * sizeof(float), st), "router clear logits");
+                    k::maca_bf16_pair_q8(dx, dw, dy, dw + 256 * n_in, dy + 256 * t, q, t, st);
+                    const auto got = down(dy, t * 257);
+                    const size_t nbytes = k::native_q8_1_bytes(n_in, t);
+                    if (down(q, nbytes) != down(qref, nbytes)) ++bad;
+                    for (int c = 0; c < t; ++c) {
+                        if (std::memcmp(got.data() + c * 256, ref.data() + c * 257, 256 * sizeof(float)) ||
+                            std::memcmp(&got[256 * t + c], &ref[c * 257 + 256], sizeof(float))) ++bad;
+                    }
+                }
+                cudaFree(q); cudaFree(qref); cudaStreamDestroy(st);
+            }
+#endif
             for (const int n_tok : {1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 64, 100, 240, 256}) {
                 ck(cudaMemset(dy, 0, (size_t) max_tok * n_out * 4), "clr");
                 k::bf16_gemv_fp32_mmvf_multi(dx, n_in, dw, dy, n_out, n_in, n_out, n_tok, nullptr);

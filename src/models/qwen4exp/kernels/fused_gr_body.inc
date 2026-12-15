@@ -582,47 +582,148 @@ void launch_staged(int depth, const GrMulti& c, dim3 grid, size_t smem, cudaStre
 }
 
 #ifdef USE_MACA
+// --exp maca_gr: bit 0 pairs the residual write with the cached-xn up, bit 1 specializes down.
+constexpr bool kShortGr = N == 2048 && LR == 256;
+int maca_gr_mode() {
+    if constexpr (!kShortGr) return 0;
+    static const double mode = basalt::core::exp_flag("maca_gr");
+    return mode == 1 || mode == 2 || mode == 3 ? (int) mode : 0;
+}
+
+// Each stream starts on a thread-stride boundary. Keep both float4s across the
+// reduction so an in-place residual update never needs to reread its input.
+template <int Width>
+__global__ void __launch_bounds__(THREADS) gr_norm_cached_kernel(GrMulti m) {
+    static_assert(Width == 2 * THREADS * 4);
+    pdl_wait();
+    __shared__ float part[WARPS];
+    __shared__ float scale;
+    const FusedGrArgs& a = m.a[blockIdx.x];
+    const int c = blockIdx.y, t = threadIdx.x;
+    const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+    float4 r[2];
+    float ss = 0.0f;
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const int d = (t + q * THREADS) * 4;
+        float4 v = *reinterpret_cast<const float4*>(a.R + c * Width + d);
+        if (a.apply) {
+            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
+            v.x = fmaf(b.x, gw, v.x); v.y = fmaf(b.y, gw, v.y);
+            v.z = fmaf(b.z, gw, v.z); v.w = fmaf(b.w, gw, v.w);
+        }
+        r[q] = v;
+        const float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        ss += sq;
+    }
+    const float sum = warp_sum(ss);
+    if ((t & 31) == 0) part[t >> 5] = sum;
+    __syncthreads();
+    if (t == 0) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s += part[w];
+        scale = rsqrtf(s / (float) Width + a.eps);
+        a.rs[c] = scale;
+    }
+    __syncthreads();
+    float* xn = m.xn + (size_t) blockIdx.x * D;
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const int i = c * Width + (t + q * THREADS) * 4;
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
+        const float4 v = r[q];
+        if (a.apply) {
+            a.R_out[i] = v.x; a.R_out[i + 1] = v.y;
+            a.R_out[i + 2] = v.z; a.R_out[i + 3] = v.w;
+        }
+        *reinterpret_cast<float4*>(xn + i) = make_float4(v.x * g.x * scale, v.y * g.y * scale,
+                                                        v.z * g.z * scale, v.w * g.w * scale);
+    }
+}
+
+// Rank 256: a lane reuses the same eight activations for every row it owns.
+// Publish the dot products, then process adjacent output columns together.
+template <int T>
+__global__ void __launch_bounds__(THREADS) gr_up_cached_kernel(GrMulti m) {
+    pdl_wait();
+    __shared__ float dots[T][HC][UPM_COLS];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = blockIdx.x * UPM_COLS;
+    float lo[T][8];
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) lo[k][j] = m.a[k].lo[lane * 8 + j];
+    }
+#pragma unroll 2
+    for (int j = 0; j < HC * UPM_COLS / WARPS; ++j) {
+        const int r = warp + j * WARPS;
+        const int c = r / UPM_COLS, col = r % UPM_COLS;
+        const uint4* w = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) (c * N + d0 + col) * LR);
+        const uint4 weight = __ldg(w + lane);
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float v = warp_sum(dot8(weight, lo[k]));
+            if (lane == k) dots[k][c][col] = v;
+        }
+    }
+    __syncthreads();
+    if (t < T * UPM_COLS) {
+        const int k = t / UPM_COLS, col = t % UPM_COLS;
+        const float* xn = m.xn + (size_t) k * D + d0 + col;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            // The original shared-memory store rounded this product before the sum.
+            s += __fmul_rn(xn[c * N], sigmoidf_(dots[k][c][col]));
+        }
+        m.a[k].mixed[d0 + col] = s / (float) HC;
+    }
+}
+
 // Single-buffered low-register gr_down for MACA: drops the software cp.async ring (saving 48+ regs/thread)
 // and uses fewer warps per block (2 or 4) to expand the grid from 33 blocks to 65..130 blocks on C600-A.
 // Each lane's dot8v and warp_sum reduction order is bitwise identical to gr_down_staged_kernel.
-template <int MAX_T, int BLOCK_WARPS>
+template <int MAX_T, int BLOCK_WARPS, int TILE = H_TILE>
 __global__ void __launch_bounds__(BLOCK_WARPS * 32) gr_down_maca_kernel(GrMulti m) {
     constexpr int BTHREADS = BLOCK_WARPS * 32;
     constexpr int DBLOCKS = LR / BLOCK_WARPS;
-    extern __shared__ __align__(16) float4 hbuf[];      // 1 buffer: [T][2][H_TILE/8] float4
+    static_assert(D % TILE == 0 && TILE % 256 == 0);
+    constexpr int rounds = TILE / 256;
+    extern __shared__ __align__(16) float4 hbuf[];      // 1 buffer: [T][2][TILE/8] float4
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int T = m.T;
+    const int T = MAX_T == kFusedGrMaxT ? m.T : MAX_T;
     const bool inject_block = int(blockIdx.x) >= DBLOCKS;
     const int row = inject_block ? ((int(blockIdx.x) - DBLOCKS) * BLOCK_WARPS + warp)
                                  : (int(blockIdx.x) * BLOCK_WARPS + warp);
     const bool active = !(inject_block && (m.a[0].w_inject == nullptr || row >= HC));
-    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
-    const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
+    const uint16_t* weights = inject_block ? m.a[0].w_inject : m.a[0].w_down;
+    const uint4* w4 = active ? reinterpret_cast<const uint4*>(weights + (size_t) row * D) : nullptr;
     float acc[MAX_T];
 #pragma unroll
     for (int k = 0; k < MAX_T; ++k) acc[k] = 0.0f;
     pdl_wait();
 #pragma unroll 1
-    for (int h = 0; h < N_HTILES; ++h) {
-        for (int i = t; i < T * (H_TILE / 4); i += BTHREADS) {
-            const int k = i / (H_TILE / 4), s4 = i - k * (H_TILE / 4);
-            const float* src = m.xn + (size_t) k * D + (size_t) h * H_TILE + (size_t) s4 * 4;
-            hbuf[(size_t) k * (H_TILE / 4) + (s4 & 1) * (H_TILE / 8) + (s4 >> 1)] =
+    for (int h = 0; h < D / TILE; ++h) {
+        for (int i = t; i < T * (TILE / 4); i += BTHREADS) {
+            const int k = i / (TILE / 4), s4 = i - k * (TILE / 4);
+            const float* src = m.xn + (size_t) k * D + (size_t) h * TILE + (size_t) s4 * 4;
+            hbuf[(size_t) k * (TILE / 4) + (s4 & 1) * (TILE / 8) + (s4 >> 1)] =
                 *reinterpret_cast<const float4*>(src);
         }
         __syncthreads();
         if (active) {
-            uint4 wv[HQ];
+            uint4 wv[rounds];
 #pragma unroll
-            for (int q = 0; q < HQ; ++q) wv[q] = __ldg(w4 + h * (H_TILE / 8) + lane + 32 * q);
+            for (int q = 0; q < rounds; ++q) wv[q] = __ldg(w4 + h * (TILE / 8) + lane + 32 * q);
 #pragma unroll
-            for (int q = 0; q < HQ; ++q) {
+            for (int q = 0; q < rounds; ++q) {
                 const int j = lane + 32 * q;
 #pragma unroll
                 for (int k = 0; k < MAX_T; ++k) {
                     if (k < T) {
-                        const float4* pk = hbuf + (size_t) k * (H_TILE / 4);
-                        acc[k] += dot8v(wv[q], pk[j], pk[H_TILE / 8 + j]);
+                        const float4* pk = hbuf + (size_t) k * (TILE / 4);
+                        acc[k] += dot8v(wv[q], pk[j], pk[TILE / 8 + j]);
                     }
                 }
             }
@@ -643,6 +744,14 @@ __global__ void __launch_bounds__(BLOCK_WARPS * 32) gr_down_maca_kernel(GrMulti 
             m.a[k].lo[row] = x / (1.0f + __expf(-x));
         }
     }
+}
+
+// One full stream per tile at T=1,2. Keep the shorter tile for longer windows.
+template <int T>
+void launch_maca_short_down(const GrMulti& m, cudaStream_t st) {
+    constexpr int tile = T <= 2 ? N : H_TILE;
+    launch_pdl(gr_down_maca_kernel<T, WARPS, tile>, dim3(DOWN_BLOCKS + 1), dim3(THREADS),
+               (size_t) T * tile * sizeof(float), st, m);
 }
 
 template <int MT>
@@ -739,6 +848,11 @@ void launch_multi(const GrMulti& m_in, int variant, cudaStream_t st, unsigned lo
             m.a[k].w_up = wu;
         }
     }
+    const int mode = variant == kHcStaged && n_tok <= 4 ? maca_gr_mode() : 0;
+    if (mode & 1) {
+        if constexpr (kShortGr) launch_pdl(gr_norm_cached_kernel<N>, dim3((unsigned) n_tok, HC), dim3(THREADS), 0, st, m);
+    }
+    else
 #endif
     if (variant >= kHcSplit) launch_pdl(gr_norm_split_kernel, dim3((unsigned) n_tok, HC), dim3(THREADS), 0, st, m);
     else launch_pdl(gr_norm_multi_kernel, dim3((unsigned) n_tok), dim3(THREADS), 0, st, m);
@@ -769,6 +883,16 @@ void launch_multi(const GrMulti& m_in, int variant, cudaStream_t st, unsigned lo
                 }
                 return 8;
             }();
+            if constexpr (kShortGr) {
+                if (maca_warps == WARPS && (mode & 2)) {
+                    switch (ct) {
+                        case 1: launch_maca_short_down<1>(c, st); continue;
+                        case 2: launch_maca_short_down<2>(c, st); continue;
+                        case 3: launch_maca_short_down<3>(c, st); continue;
+                        case 4: launch_maca_short_down<4>(c, st); continue;
+                    }
+                }
+            }
             if (maca_warps > 0) {
                 launch_maca_down<kFusedGrMaxT>(maca_warps, c, ct, st);
             } else {
@@ -782,6 +906,19 @@ void launch_multi(const GrMulti& m_in, int variant, cudaStream_t st, unsigned lo
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+#ifdef USE_MACA
+    if constexpr (kShortGr) {
+        if (mode & 1) {
+            const dim3 grid(UPM_BLOCKS), block(THREADS);
+            switch (n_tok) {
+                case 1: return launch_pdl(gr_up_cached_kernel<1>, grid, block, 0, st, m);
+                case 2: return launch_pdl(gr_up_cached_kernel<2>, grid, block, 0, st, m);
+                case 3: return launch_pdl(gr_up_cached_kernel<3>, grid, block, 0, st, m);
+                case 4: return launch_pdl(gr_up_cached_kernel<4>, grid, block, 0, st, m);
+            }
+        }
+    }
+#endif
     launch_pdl(gr_up_multi_kernel, dim3(UPM_BLOCKS), dim3(THREADS), 0, st, m);
 }
 
@@ -981,6 +1118,41 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) {
             if (ok_variant[2] && !all_same(set[0], set[1], T, apply, why[2])) ok_variant[2] = false;
             if (ok && ok_variant[3] && !all_same(set[0], set[2], T, apply, why[3])) ok_variant[3] = false;
             if (ok && T == 1 && single_ok && !all_same(set[3], set[0], T, apply, why[1])) single_ok = false;
+#ifdef USE_MACA
+            if (maca_gr_mode() && apply && T <= 4 && ok_variant[kHcStaged] && ok) {
+                // Compare the in-place layer and final mixer with an independent out-of-place read.
+                for (bool head : {false, true}) {
+                    if (!ok || !ok_variant[kHcStaged]) break;
+                    for (int v : {0, 2}) {
+                        GrMulti m{};
+                        m.T = T;
+                        m.xn = set[v].xn;
+                        const size_t span = (size_t) ((uint8_t*) (set[v].mixed + (size_t) TM * N) - (uint8_t*) set[v].R_out);
+                        ok = ok && cudaMemsetAsync(set[v].R_out, 0xFF, span, st) == cudaSuccess;
+                        if (v == 2) {
+                            ok = ok && cudaMemcpyAsync(set[v].R_out, d_R, (size_t) T * D * sizeof(float),
+                                                       cudaMemcpyDeviceToDevice, st) == cudaSuccess;
+                        }
+                        for (int k = 0; k < T; ++k) {
+                            m.a[k] = a[v][k];
+                            if (v == 2) m.a[k].R = m.a[k].R_out;
+                            if (head) m.a[k].w_inject = nullptr;
+                        }
+                        if (ok) launch_multi(m, v == 0 ? kHcPlain : kHcStaged, st, nullptr, 0);
+                    }
+                    if (!ok || cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
+                        why[0] = "in-place GR check failed";
+                        ok = false;
+                        break;
+                    }
+                    if (!all_same(set[0], set[2], T, apply, why[3]) ||
+                        !same(set[0].xn, set[2].xn, (size_t) T * D, "xn", T, apply, why[3])) {
+                        why[3] = (head ? "in-place head: " : "in-place layer: ") + why[3];
+                        ok_variant[kHcStaged] = false;
+                    }
+                }
+            }
+#endif
         }
     }
     if (!single_ok && ok) {                            // the plain read itself disagrees with the single-token read
@@ -1019,6 +1191,11 @@ void fused_gr_check() {
     if (want >= kHcStaged && okv[kHcStaged]) use = kHcStaged;
     else if (okv[kHcSplit]) use = kHcSplit;
     g_variant[dev].store(use);
+#ifdef USE_MACA
+    if (maca_gr_mode())
+        basalt::log::info("basalt hc", "CUDA%d: maca_gr=%d, staged check %s", dev, maca_gr_mode(),
+                          use == kHcStaged ? "passed" : "failed, experiment disabled");
+#endif
     if (!ran)
         basalt::log::warn("basalt hc", "CUDA%d: the check of split/staged could not run (%s)", dev, why[0].c_str());
     static const char* const name[4] = {"", "plain", "split", "staged"};

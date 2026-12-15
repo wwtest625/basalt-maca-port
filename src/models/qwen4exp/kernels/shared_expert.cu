@@ -27,6 +27,9 @@
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#ifdef USE_MACA
+#include "basalt/kernels/q8_1_fm.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -193,6 +196,31 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi_rows: ") + cudaGetErrorString(e));
 }
+
+#ifdef USE_MACA
+namespace {
+// As in iq_kernels.cu, build without fast math. The routed experts' q8_1
+// division must not use the shared expert's fast-math rounding.
+__global__ void scale_and_quantize(float* out, const float* g, const float* x, Q81Fm* routed) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (blockIdx.y) {
+        q8_1_store_fm(x[i], routed, i / 32, i & 31);
+    } else {
+        const float gt = __fdividef(1.0f, 1.0f + __expf(-g[i / 2048]));
+        out[i] *= gt;
+    }
+}
+}  // namespace
+
+void shared_expert_gated_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, const float* g,
+                              float* out, int64_t n_ff, const float* x, void* routed, void* stream) {
+    shared_expert_multi_rows(n_tok, nw, gate, up, out, 2048, n_ff, stream);
+    const dim3 grid(8 * n_tok, 2);
+    scale_and_quantize<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(out, g, x, static_cast<Q81Fm*>(routed));
+    const auto e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+}
+#endif
 
 uint64_t shared_expert_scratch_bytes(int64_t n_ff) {
     // gate (n_ff f32) | up (n_ff f32) | q8_0 (n_ff/32*34) | q8k (n_ff/256*292) | g (1 f32), 16-byte aligned

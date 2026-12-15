@@ -34,6 +34,13 @@ struct Verifier::WindowRecorder {
         if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
     }
     bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
+#ifdef USE_MACA
+    // For short, fully resident windows the two events per layer cost more than the overlap.
+    bool fork_shared_expert() const {
+        if (v_.unpacked_ && v_.ar_on() && !dm && !v_.batch_rec_ && T <= 3) return false;
+        return !v_.prof_on_ && v_.sh_cs_ && v_.ev_fork_ && v_.ev_join_;
+    }
+#endif
 
     Verifier& v_;
     int T;

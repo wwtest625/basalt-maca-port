@@ -114,6 +114,18 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
     } else load8_q4(p, value, row, d0, out);
 }
 
+#ifdef USE_MACA
+template <int KV_MODE, int Split>
+__device__ __forceinline__ void maca_attn_chunk(const float* __restrict__ q, QsaAttnPools p,
+                                                 const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+                                                 int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
+                                                 float* __restrict__ part_m, float* __restrict__ part_l,
+                                                 int n_chunks, int cap, long long scratch_stride) {
+    constexpr int G = Q4_SHAPE.heads / 2 / Split;
+    const int group = blockIdx.x % Split;
+    const int chunk = blockIdx.x / Split, kvh = blockIdx.y;
+    q += ((size_t) blockIdx.z * n_kv_heads * Split + kvh * (Split - 1) + group) * G * HD;
+#else
 template <int KV_MODE, bool SEG = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
@@ -125,6 +137,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     if constexpr (SEG) p = tab.slots[tab.rows[blockIdx.z].slot].pools();
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+#endif
     ids += (size_t) blockIdx.z * (size_t) cap;
     step += (size_t) blockIdx.z * kStepCount;
     part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
@@ -134,11 +147,15 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     __shared__ float sp[G][CHUNK];                // scores, then probabilities
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     const int n_ids = __ldg(step + kStepWidth);
+#ifdef USE_MACA
+    const int slot = (kvh * n_chunks + chunk) * Split + group;
+#else
     const int chunk = blockIdx.x, kvh = blockIdx.y;
+    const int slot = kvh * n_chunks + chunk;
+#endif
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
     const int n_here = min(CHUNK, n_ids - c0);
-    const int slot = kvh * n_chunks + chunk;
     if (n_here <= 0) {
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
@@ -191,6 +208,9 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+#ifdef USE_MACA
+#pragma unroll 8
+#endif
     for (int c = 0; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
         float v;
@@ -238,10 +258,48 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
+#ifdef USE_MACA
+template <int KV_MODE, bool SEG = false>
+__global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* q, QsaAttnPools p, const int32_t* ids,
+                                                             const int32_t* step, int n_kv_heads, int page_size,
+                                                             float scale, float* part_acc, float* part_m, float* part_l,
+                                                             int n_chunks, int cap = 0, long long scratch_stride = 0,
+                                                             QsaSegTable tab = {}) {
+    if constexpr (SEG) p = tab.slots[tab.rows[blockIdx.z].slot].pools();
+    if constexpr (KV_MODE == 0 && G == 8 && !SEG) {
+        if (cap > 0 && gridDim.z <= 3) {
+            // On graph replay the live width is device-side. Use spare chunk blocks for independent groups of heads.
+            const int width = step[blockIdx.z * kStepCount + kStepWidth];
+            const int live = min(n_chunks, (width + CHUNK - 1) / CHUNK);
+            if (live * 4 <= n_chunks) {
+                if (blockIdx.x < live * 4)
+                    maca_attn_chunk<0, 4>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                                          n_chunks, cap, scratch_stride);
+                return;
+            }
+            if (live * 2 <= n_chunks) {
+                if (blockIdx.x < live * 2)
+                    maca_attn_chunk<0, 2>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                                          n_chunks, cap, scratch_stride);
+                return;
+            }
+        }
+    }
+    maca_attn_chunk<KV_MODE, 1>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                                n_chunks, cap, scratch_stride);
+}
+#endif
+
 __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict__ part_acc,
                                                         const float* __restrict__ part_m,
                                                         const float* __restrict__ part_l, int n_chunks,
+#ifdef USE_MACA
+                                                        float* __restrict__ attn, long long scratch_stride = 0,
+                                                        const int32_t* steps = nullptr) {
+    const int active = steps ? min(n_chunks, (steps[blockIdx.y * kStepCount + kStepWidth] + CHUNK - 1) / CHUNK) : n_chunks;
+#else
                                                         float* __restrict__ attn, long long scratch_stride = 0) {
+#endif
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
@@ -250,9 +308,15 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict_
     const int kvh = h / G, hl = h % G;
     const int d = threadIdx.x;
     float M = -FLT_MAX;
+#ifdef USE_MACA
+    for (int c = 0; c < active; ++c) M = fmaxf(M, part_m[(kvh * n_chunks + c) * G + hl]);
+    float L = 0.0f, acc = 0.0f;
+    for (int c = 0; c < active; ++c) {
+#else
     for (int c = 0; c < n_chunks; ++c) M = fmaxf(M, part_m[(kvh * n_chunks + c) * G + hl]);
     float L = 0.0f, acc = 0.0f;
     for (int c = 0; c < n_chunks; ++c) {
+#endif
         const int slot = kvh * n_chunks + c;
         const float m = part_m[slot * G + hl];
         if (m == -FLT_MAX) continue;
@@ -306,7 +370,11 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         ATTN_CHUNK(0)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     attn_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,
+#ifdef USE_MACA
+                                                                                  attn, stride, steps);
+#else
                                                                                   attn, stride);
+#endif
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_decode_attn_batch: %s", cudaGetErrorString(e));

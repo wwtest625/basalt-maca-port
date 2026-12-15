@@ -77,7 +77,13 @@ void ref_q8_double(const std::vector<float>& x, int64_t ntok, int64_t cols, cons
             double s = 0.0;
             for (int64_t b = 0; b < nb; ++b) {
                 const block_q8_0& blk = w[(size_t) (r * nb + b)];
+#ifdef USE_MACA
+                __half dh;
+                static_assert(sizeof(dh) == sizeof(blk.d));
+                std::memcpy(static_cast<void*>(&dh), &blk.d, sizeof(dh));
+#else
                 const __half dh = __ushort_as_half(blk.d);
+#endif
                 int idot = 0;
                 for (int i = 0; i < 32; ++i) idot += (int) aq[(size_t) (t * cols + b * 32 + i)] * (int) blk.qs[i];
                 s += (double) idot * ((double) ad[(size_t) (t * nb + b)] * (double) __half2float(dh));
@@ -288,8 +294,14 @@ void test_i8row_window_invariance(std::mt19937& rng) {
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     std::uniform_int_distribution<int> code(-127, 127);
     struct Sh { const char* name; int M, K; };
+#ifdef USE_MACA
+    const Sh shs[] = {{"kv", 512, 2048}, {"out", 2048, 4096}, {"z", 4096, 2048}, {"qkv", 8192, 2048},
+                      {"tail", 513, 2048}, {"shared down", 2048, 512}};
+    constexpr int TMAX = 4;
+#else
     const Sh shs[] = {{"shared gate [512x2048]", 512, 2048}, {"shared down [2048x512]", 2048, 512}};
     constexpr int TMAX = 320;
+#endif
     for (const auto& s : shs) {
         std::vector<uint8_t> w((size_t) s.M * s.K + (size_t) s.M * 4);
         for (size_t i = 0; i < (size_t) s.M * s.K; ++i) w[i] = (uint8_t) (int8_t) code(rng);
@@ -308,12 +320,61 @@ void test_i8row_window_invariance(std::mt19937& rng) {
         bk::native_quantize_q8_1(dx, dxq, s.K, TMAX, st);
         ck(cudaMalloc(&y1, (size_t) TMAX * s.M * 4), "i8 y");
         const size_t colb = bk::native_q8_1_bytes(s.K, 1);
+#ifdef USE_MACA
+        // A triple launch always uses the original 32-lane path.
+        float* other = nullptr;
+        ck(cudaMalloc(&other, (size_t) TMAX * s.M * 4), "i8 other");
+        for (int c = 0; c < TMAX; ++c) {
+            const bk::I8RowMat triple[] = {{dw, y1 + (size_t) c * s.M, s.M}, {dw, other, s.M}, {dw, other + s.M, s.M}};
+            bk::native_i8row_mmvq_multi(triple, 3, (const char*) dxq + (size_t) c * colb, s.K, 1, st);
+        }
+#else
         for (int c = 0; c < TMAX; ++c)
             bk::native_i8row_mmvq(dw, (const char*) dxq + (size_t) c * colb, y1 + (size_t) c * s.M, s.K, s.M, 1, st);
+#endif
         std::vector<float> ref((size_t) TMAX * s.M), got((size_t) TMAX * s.M);
         ck(cudaMemcpyAsync(ref.data(), y1, ref.size() * 4, cudaMemcpyDeviceToHost, st), "i8 ref");
         ck(cudaStreamSynchronize(st), "i8 sync");
+#ifdef USE_MACA
+        if (s.K == 2048 && (s.M == 8192 || s.M == 512)) {
+            const int rows = s.M == 8192 ? 4096 : 512;
+            // Use a separate matrix with different codes and its own trailing scales.
+            void* dw2 = nullptr;
+            const size_t bytes = (size_t) rows * (s.K + 4);
+            ck(cudaMalloc(&dw2, bytes), "pair weights");
+            for (size_t i = 0; i < (size_t) rows * s.K; ++i) w[i] = (uint8_t) (int8_t) code(rng);
+            for (float& v : sc) v = 0.002f + 0.02f * std::abs(dist(rng));
+            std::memcpy(w.data() + (size_t) rows * s.K, sc.data(), (size_t) rows * 4);
+            ck(cudaMemcpy(dw2, w.data(), bytes, cudaMemcpyHostToDevice), "pair weights up");
+            std::vector<float> ref2((size_t) TMAX * rows);
+            for (int c = 0; c < TMAX; ++c) {
+                const bk::I8RowMat triple[] = {{dw2, other + c * rows, rows}, {dw, y1, s.M}, {dw, y1 + s.M, s.M}};
+                bk::native_i8row_mmvq_multi(triple, 3, (const char*) dxq + c * colb, s.K, 1, st);
+            }
+            ck(cudaMemcpyAsync(ref2.data(), other, ref2.size() * 4, cudaMemcpyDeviceToHost, st), "pair ref");
+            for (int t : {1, 2, 3, 4}) {
+                ck(cudaMemsetAsync(y1, 0xff, t * s.M * 4, st), "pair clear");
+                ck(cudaMemsetAsync(other, 0xff, t * rows * 4, st), "pair clear");
+                const bk::I8RowMat pair[] = {{dw, y1, s.M}, {dw2, other, rows}};
+                bk::native_i8row_mmvq_multi(pair, 2, dxq, s.K, t, st);
+                for (int i = 0; i < 2; ++i) {
+                    const size_t nbytes = (size_t) t * pair[i].n_out * 4;
+                    ck(cudaMemcpyAsync(got.data(), pair[i].y, nbytes, cudaMemcpyDeviceToHost, st), "pair result");
+                    ck(cudaStreamSynchronize(st), "pair sync");
+                    if (std::memcmp(got.data(), i ? ref2.data() : ref.data(), nbytes)) {
+                        std::printf("FAIL i8row pair %s matrix %d T=%d\n", s.name, i, t);
+                        std::exit(1);
+                    }
+                }
+            }
+            std::printf("PASS i8row pair %d + %d T=1..4\n", s.M, rows);
+            cudaFree(dw2);
+        }
+        cudaFree(other);
+        for (int T : {1, 2, 3, 4}) {
+#else
         for (int T : {4, 16, 17, 31, 32, 33, 64, 65, 96, 127, 128, 129, 192, 242, 255, 256, 257, 320}) {
+#endif
             ck(cudaMemsetAsync(y1, 0xff, (size_t) TMAX * s.M * 4, st), "i8 clear");
             bk::native_i8row_mmvq(dw, dxq, y1, s.K, s.M, T, st);
             ck(cudaMemcpyAsync(got.data(), y1, (size_t) T * s.M * 4, cudaMemcpyDeviceToHost, st), "i8 got");
@@ -324,6 +385,67 @@ void test_i8row_window_invariance(std::mt19937& rng) {
             }
         }
         std::printf("PASS native_i8row_mmvq %s T up to %d: bitwise one column each\n", s.name, TMAX);
+#ifdef USE_MACA
+        if (s.K == 512 && s.M == 2048) {
+            float *up = nullptr, *fused = nullptr;
+            ck(cudaMalloc(&up, hx.size() * sizeof(float)), "swiglu up");
+            ck(cudaMalloc(&fused, got.size() * sizeof(float)), "swiglu result");
+            for (size_t i = 0; i < hx.size(); ++i)
+                hx[i] = i < 32 ? 0.0f : dist(rng) * (i < 64 ? 1.0e9f : 10.0f);
+            ck(cudaMemcpy(up, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "swiglu input");
+            std::vector<uint8_t> quant(3 * colb);
+            double max_abs = 0.0, max_rel = 0.0;
+            for (int t : {1, 2, 3}) {
+                const size_t bytes = (size_t) t * s.M * sizeof(float);
+                bk::native_swiglu_quantize_q8_1(dx, up, dxq, s.K, t, st);
+                bk::native_i8row_mmvq(dw, dxq, y1, s.K, s.M, t, st);
+                ck(cudaMemsetAsync(fused, 0xff, bytes, st), "swiglu clear");
+                bk::native_i8row_swiglu_down(dx, up, dw, fused, s.K, s.M, t, st);
+                ck(cudaMemcpyAsync(ref.data(), y1, bytes, cudaMemcpyDeviceToHost, st), "swiglu ref");
+                ck(cudaMemcpyAsync(got.data(), fused, bytes, cudaMemcpyDeviceToHost, st), "swiglu got");
+                ck(cudaStreamSynchronize(st), "swiglu sync");
+                if (std::memcmp(ref.data(), got.data(), bytes)) {
+                    std::printf("FAIL i8row SwiGLU down T=%d\n", t);
+                    std::exit(1);
+                }
+                if (t != 3) continue;
+                ck(cudaMemcpy(quant.data(), dxq, quant.size(), cudaMemcpyDeviceToHost), "swiglu blocks");
+                for (int c = 0; c < t; ++c) {
+                    bk::native_i8row_swiglu_down(dx + c * s.K, up + c * s.K, dw, fused, s.K, s.M, 1, st);
+                    ck(cudaMemcpyAsync(got.data(), fused, s.M * sizeof(float), cudaMemcpyDeviceToHost, st), "swiglu single");
+                    ck(cudaStreamSynchronize(st), "swiglu single sync");
+                    if (std::memcmp(ref.data() + c * s.M, got.data(), s.M * sizeof(float))) {
+                        std::printf("FAIL i8row SwiGLU down position %d\n", c);
+                        std::exit(1);
+                    }
+                    // Decode the unfused q8_1 input on the host and sum in double precision.
+                    for (int r = 0; r < s.M; ++r) {
+                        double sum = 0, magnitude = 0;
+                        for (int b = 0; b < s.K / 32; ++b) {
+                            const uint8_t* block = quant.data() + c * colb + 36 * b;
+                            __half d;
+                            std::memcpy(static_cast<void*>(&d), block, sizeof(d));
+                            int dot = 0;
+                            for (int j = 0; j < 32; ++j)
+                                dot += int(int8_t(w[r * s.K + 32 * b + j])) * int(int8_t(block[4 + j]));
+                            const double part = double(dot) * __half2float(d) * sc[r];
+                            sum += part;
+                            magnitude += std::abs(part);
+                        }
+                        const double error = std::abs(got[r] - sum);
+                        if (!(error <= 1e-6 * magnitude + 1e-12)) {
+                            std::printf("FAIL i8row SwiGLU CPU row %d column %d\n", r, c);
+                            std::exit(1);
+                        }
+                        max_abs = std::max(max_abs, error);
+                        max_rel = std::max(max_rel, error / std::max(1e-12, std::abs(sum)));
+                    }
+                }
+            }
+            std::printf("PASS i8row SwiGLU down T=1..3 CPU max abs %.8g rel %.8g\n", max_abs, max_rel);
+            cudaFree(up); cudaFree(fused);
+        }
+#endif
         cudaFree(dw); cudaFree(dxq); cudaFree(dx); cudaFree(y1);
     }
     cudaStreamDestroy(st);
@@ -625,6 +747,13 @@ void run_bench_planes(std::mt19937& rng) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef USE_MACA
+    if (argc == 2 && std::strcmp(argv[1], "--i8row") == 0) {
+        std::mt19937 rng(42);
+        test_i8row_window_invariance(rng);
+        return 0;
+    }
+#endif
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major < 12) {
         std::printf("SKIP: requires Blackwell (sm_120+)\n");

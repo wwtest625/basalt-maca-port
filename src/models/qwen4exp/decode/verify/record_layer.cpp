@@ -291,8 +291,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
+#ifdef USE_MACA
+    const bool sh_fork = fork_shared_expert();
+#else
     const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
                          v_.ev_join_ != nullptr;
+#endif
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
     // the ring on its own stream, forked after the router, joined where the side branch is
     const bool pk_ring = dm && sh_fork && sh_stream == v_.sh_hi_ && v_.ring_hi_ != nullptr;
@@ -369,10 +373,21 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
                                                          (int) N, (int) g.n_ff));
+#ifdef USE_MACA
+    // Only the shared expert consumes the fast-math q8_1 image. Routed experts quantize separately.
+    const bool paired_q8 = sh_pair && expanded && !sh_fork && !v_.batch_rec_ && n <= 3 && N == 2048 && NE == 256 &&
+                           !v_.tile_layer(l) && cpu::expert_layout().fmt[(size_t) l].gu_act != cpu::kNativeActF32;
+#endif
     if (routed) {
     } else if (router_multi) {
         try {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
+#ifdef USE_MACA
+            if (paired_q8) {
+                maca_bf16_pair_q8(xm, (const uint16_t*) w_router->data, v_.logits_, (const uint16_t*) w_gi->data,
+                                  v_.sh_g_, v_.xq_, n, cs);
+            } else
+#endif
             if (sh_pair) {
                 bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, NE,
                                          (const uint16_t*) w_gi->data, v_.sh_g_, 1, 1, N, n, cs);
@@ -495,6 +510,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
+#ifdef USE_MACA
+            if (paired_q8)
+                shared_expert_gated_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.sh_g_, v_.shared_, g.n_ff, xm,
+                                         v_.nat_xq_, sh_stream);
+            else
+#endif
             if (sh_read)
                 shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
                                          v_.ev_sh2_);
@@ -511,6 +532,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     // dm: the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call and a tile layer's gate/up read
     // mixed_, which stays live until post
+#ifdef USE_MACA
+    if (paired_q8) {}   // the shared expert's last launch also wrote nat_xq_
+    else
+#endif
     if (dm || v_.tile_layer(l)) {}
     else if (basalt::kernels::cpu::expert_layout().native)
         native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);

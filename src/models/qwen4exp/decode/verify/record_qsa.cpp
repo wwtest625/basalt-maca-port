@@ -52,7 +52,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // indexer appends of the group's rows in one launch, the same bits
     const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
     const bool k8v5_batch = v_.batch_rec_ && st.kv_k8v5;
+#ifdef USE_MACA
+    // Keep resident FP16 windows on one stream so K/V can share the quantized input in a single launch.
+    const bool fp16_solo = !v_.batch_rec_ && N == 2048 && ID == 128 && NH == 16 && NKV == 2 && n <= 8 &&
+                           !st.kv_int8 && !st.kv_k8v5 && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
+                           st.kv_mode == 0 && st.k_pool && st.v_pool && !st.k_q && !st.v_q;
+    const bool fused_pre = (((st.kv_int8 || fp16_batch || fp16_solo) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
+#else
     const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
+#endif
                            qsa_dec_fused_supported(s);
     // --kv q4_0 in the same prelude: the rotation and the Q4_0 pack live in that launch, so the layer stops paying
     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. Mode 0 only; a streamed q4_0
@@ -90,7 +98,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     };
     // K, V and the indexer key/query each on a branch of their own, beside the query (one row: the
     // multi-row GEMV is the one-row one)
-    const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
+    const bool qsaf_wide =
+#ifdef USE_MACA
+        !fp16_solo &&
+#endif
+        ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
@@ -203,8 +215,19 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         else for (int t = 0; t < T; ++t)
             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
         stamp(l, 7);
+#ifdef USE_MACA
+        if (fp16_solo && n <= 3 && wk->native_type == kNativeI8Row && wv->native_type == kNativeI8Row &&
+            (((uintptr_t) wk->native_data | (uintptr_t) wv->native_data) & 15) == 0) {
+            const I8RowMat kv[] = {{wk->native_data, v_.kcur_, (int) (NKV * HD)},
+                                   {wv->native_data, v_.vcur_, (int) (NKV * HD)}};
+            native_i8row_mmvq_multi(kv, 2, v_.xq_, (int) N, n, cs);
+        } else {
+#endif
         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+#ifdef USE_MACA
+        }
+#endif
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);

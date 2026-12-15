@@ -545,6 +545,17 @@ __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T)
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
 
+#ifdef USE_MACA
+// Specialize short linear windows so the state stays in registers and only live rows occupy shared memory.
+template<int T>
+__global__ void maca_rec_short(DecRecArgs a) {
+    __shared__ RecSmem<8, T, true> sm;
+    a.n_embd = 2048; a.h_k = 16; a.h_v = 32; a.C = 8192;
+    a.nk = 0; a.tree_parent = nullptr; a.qkv_out = nullptr; a.single_in_place = false;
+    rec_block<T, 8, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+}
+#endif
+
 // A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
 __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRow& r, size_t state_off, const SegDst* dst,
                                                size_t off_c, size_t off_hv) {
@@ -1046,6 +1057,17 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
+#ifdef USE_MACA
+    if (n_tok <= 4 && a.n_embd == 2048 && a.h_k == 16 && a.h_v == 32 && a.C == 8192 && a.nk == 0 &&
+        !a.tree_parent && !a.qkv_out && !a.single_in_place) {
+        switch (n_tok) {
+        case 1: launch_pdl(maca_rec_short<1>, grid, block, 0, s, a); break;
+        case 2: launch_pdl(maca_rec_short<2>, grid, block, 0, s, a); break;
+        case 3: launch_pdl(maca_rec_short<3>, grid, block, 0, s, a); break;
+        case 4: launch_pdl(maca_rec_short<4>, grid, block, 0, s, a); break;
+        }
+    } else
+#endif
     by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }

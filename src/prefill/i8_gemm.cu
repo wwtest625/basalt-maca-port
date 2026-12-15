@@ -1038,6 +1038,34 @@ void i8_epilogue(const int* sums, const float* sa, const float* sw, void* dst, i
         sums, sa, sw, dst, ld, rows, tokens, (int) epi);
 }
 
+// Contiguous K=2048 decode head. Each eight-lane group owns one row, sharing
+// its weight loads across tokens. Only the exact int32 reduction changes order.
+template<int NT>
+__global__ void i8_head_2048_kernel(const int4* __restrict__ w, const int4* __restrict__ x,
+                                    const float* __restrict__ sa, const float* __restrict__ sw,
+                                    float* __restrict__ y, int rows) {
+    const int lane = threadIdx.x & 7, row = blockIdx.x * 16 + (threadIdx.x >> 3);
+    int acc[NT] = {};
+#pragma unroll
+    for (int i = 0; i < 128; i += 8) {
+        const int4 v = w[row * 128 + i + lane];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int4 a = x[t * 128 + i + lane];
+            acc[t] = DP4A(v.x, a.x, acc[t]);
+            acc[t] = DP4A(v.y, a.y, acc[t]);
+            acc[t] = DP4A(v.z, a.z, acc[t]);
+            acc[t] = DP4A(v.w, a.w, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) acc[t] += basalt_shfl_xor(acc[t], off, 32);
+        if (lane == t) y[t * rows + row] = __fmul_rn(__fmul_rn((float) acc[t], sa[t]), sw[row]);
+    }
+}
+
 void i8_maca_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens,
                        Epilogue epi, void* stream) {
     if (tokens <= 0 || nseg < 1) return;
@@ -1071,6 +1099,20 @@ void i8_maca_segmented(const Segment* seg, int nseg, int64_t w_cols, const void*
             // Exact int32 accumulation path; row_id < 0 reads row 0.
             const int block = 128;   // four 32-lane sub-warps
             const bool aligned = (((uintptr_t) sg.w | (uintptr_t) act) & 15) == 0 && (w_cols & 15) == 0;
+            if (aligned && w_cols == 2048 && rows >= 4096 && (rows & 15) == 0 && rows / 16 <= 65535 &&
+                sg.row_ids == nullptr && sg.ld_dst == rows && epi == Epilogue::Store && tokens <= 4) {
+                const auto* w = static_cast<const int4*>(sg.w);
+                const auto* x = static_cast<const int4*>(act);
+                auto* y = static_cast<float*>(sg.dst);
+                const unsigned grid = (unsigned) rows / 16;
+                switch (tokens) {
+                    case 1: i8_head_2048_kernel<1><<<grid, block, 0, st>>>(w, x, a_scale, w_scale, y, rows); break;
+                    case 2: i8_head_2048_kernel<2><<<grid, block, 0, st>>>(w, x, a_scale, w_scale, y, rows); break;
+                    case 3: i8_head_2048_kernel<3><<<grid, block, 0, st>>>(w, x, a_scale, w_scale, y, rows); break;
+                    case 4: i8_head_2048_kernel<4><<<grid, block, 0, st>>>(w, x, a_scale, w_scale, y, rows); break;
+                }
+                continue;
+            }
             if (aligned && tokens > 1) {
                 const unsigned grid = (unsigned) std::min<int64_t>(65535, ((int64_t) rows + 3) / 4);
                 for (int t0 = 0; t0 < (int) tokens; t0 += 4) {

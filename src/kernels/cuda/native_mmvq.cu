@@ -2901,6 +2901,78 @@ __global__ void maca_i8row_pair(I8RowMat first, I8RowMat second, const Q81Block*
     maca_i8row_dot<NC, Lanes, 16>(static_cast<const int8_t*>(m.w), x, m.y, m.n_out, 64, high ? row - first.n_out : row);
 }
 
+// Stage Q8_1 activations into 16-byte-aligned shared memory once per block so multi-token
+// (NC=2..3) and wide-K (n_in=4096) int8 projections read aligned int4 vectors instead of
+// repeated unaligned 36-byte Q8_1 scalar loads. Exact same DP4A and fmaf order as maca_i8row_dot.
+template<int NC, int Lanes, int BT, int NB_MAX, int Unroll>
+__device__ __forceinline__ void maca_i8row_smem_dot(const int8_t* w, const Q81Block* x, float* y, int rows, int nb, int row) {
+    __shared__ __align__(16) int4 sqs[NC][NB_MAX][2];
+    __shared__ float sds[NC][NB_MAX];
+    const int tid = threadIdx.x;
+    pdl_launch_dependents();
+    pdl_wait();
+    for (int idx = tid; idx < NC * nb; idx += BT) {
+        const int c = idx / nb, k = idx % nb;
+        const Q81Block& blk = x[c * nb + k];
+        sds[c][k] = __low2float(blk.ds);
+        const int* p = reinterpret_cast<const int*>(blk.qs);
+        sqs[c][k][0] = make_int4(p[0], p[1], p[2], p[3]);
+        sqs[c][k][1] = make_int4(p[4], p[5], p[6], p[7]);
+    }
+    __syncthreads();
+    const int lane = tid % Lanes;
+    constexpr int parts = Lanes == 4 ? 1 : 2;
+    constexpr int groups = Lanes / parts;
+    const int b = lane / parts;
+    const int p_idx = lane % parts;
+    const int8_t* wr = w + size_t(row) * nb * 32;
+    const float sc = reinterpret_cast<const float*>(w + size_t(rows) * nb * 32)[row];
+    float acc[NC] = {};
+#pragma unroll Unroll
+    for (int i = 0; i < nb; i += groups) {
+        const auto* wp = reinterpret_cast<const int4*>(wr + (i + b) * 32) + p_idx;
+        const int4 a = __ldg(wp);
+        int4 d;
+        if constexpr (parts == 1) d = __ldg(wp + 1);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const int4 u0 = sqs[c][i + b][p_idx];
+            int v = DP4A(a.x, u0.x, DP4A(a.y, u0.y, DP4A(a.z, u0.z, DP4A(a.w, u0.w, 0))));
+            if constexpr (parts == 1) {
+                const int4 u1 = sqs[c][i + b][1];
+                v += DP4A(d.x, u1.x, DP4A(d.y, u1.y, DP4A(d.z, u1.z, DP4A(d.w, u1.w, 0))));
+            } else {
+                v += basalt_shfl_xor(v, 1, 32);
+            }
+#pragma unroll
+            for (int j = 0; j < groups; j += 4) {
+                const float dx = sds[c][i + (b & 3) + j];
+                acc[c] = fmaf(dx, float(j ? basalt_shfl_xor(v, j * parts, 32) : v), acc[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float sum = __fadd_rn(acc[c], basalt_shfl_xor(acc[c], parts, 32));
+        const float v = __fadd_rn(sum, basalt_shfl_xor(sum, 2 * parts, 32));
+        if (lane == 0) y[size_t(c) * rows + row] = __fmul_rn(v, sc);
+    }
+}
+
+template<int NC, int Lanes, int BT, int NB_MAX, int Unroll>
+__global__ void __launch_bounds__(BT) maca_i8row_smem(const int8_t* w, const Q81Block* x, float* y, int rows, int nb) {
+    maca_i8row_smem_dot<NC, Lanes, BT, NB_MAX, Unroll>(w, x, y, rows, nb, (blockIdx.x * BT + threadIdx.x) / Lanes);
+}
+
+template<int NC, int Lanes, int BT, int NB_MAX, int Unroll>
+__global__ void __launch_bounds__(BT) maca_i8row_pair_smem(I8RowMat first, I8RowMat second, const Q81Block* x) {
+    const int row = (blockIdx.x * BT + threadIdx.x) / Lanes;
+    const bool high = row >= first.n_out;
+    const auto m = high ? second : first;
+    maca_i8row_smem_dot<NC, Lanes, BT, NB_MAX, Unroll>(static_cast<const int8_t*>(m.w), x, m.y, m.n_out, NB_MAX,
+                                                       high ? row - first.n_out : row);
+}
+
 // Reuse each quantized SwiGLU tile across 64 output rows. Only the rounded
 // scale is consumed by i8row, so the quantized bytes can stay 16-byte aligned.
 template<int NC>
@@ -3261,6 +3333,14 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     const int rows = m.n_out[0];
     if (n == 2 && n_in == 2048 && ncols <= 3 &&
         ((rows == 8192 && m.n_out[1] == 4096) || (rows == 512 && m.n_out[1] == 512))) {
+        if (rows == 8192 && ncols >= 2) {
+            constexpr int BT = 128, L = 4;
+            const dim3 grid(unsigned((rows + m.n_out[1]) / (BT / L)));
+            if (ncols == 2) launch_pdl(maca_i8row_pair_smem<2, L, BT, 64, 2>, grid, dim3(BT), 0, s, mats[0], mats[1], x);
+            else launch_pdl(maca_i8row_pair_smem<3, L, BT, 64, 2>, grid, dim3(BT), 0, s, mats[0], mats[1], x);
+            launch_check();
+            return;
+        }
         auto run = [&](auto l) {
             constexpr int L = decltype(l)::value;
             const dim3 grid(unsigned((rows + m.n_out[1]) / (64 / L)));
@@ -3278,6 +3358,31 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     // Small grids need more lanes per row. Four columns only pay off with enough independent rows.
     if (n == 1 && (n_in == 2048 || n_in == 4096) && rows >= 512 && rows % 16 == 0 &&
         (ncols <= 3 || (ncols == 4 && rows >= 4096 && n_in == 2048))) {
+        if (n_in == 4096 && rows % 32 == 0 && ncols <= 3) {
+            if (ncols == 1) {
+                launch_pdl(maca_i8row_smem<1, 8, 256, 128, 4>, dim3(unsigned(rows / 32)), dim3(256), 0, s,
+                           m.w[0], x, m.y[0], rows, 128);
+            } else if (ncols == 2) {
+                launch_pdl(maca_i8row_smem<2, 4, 128, 128, 4>, dim3(unsigned(rows / 32)), dim3(128), 0, s,
+                           m.w[0], x, m.y[0], rows, 128);
+            } else {
+                launch_pdl(maca_i8row_smem<3, 4, 128, 128, 4>, dim3(unsigned(rows / 32)), dim3(128), 0, s,
+                           m.w[0], x, m.y[0], rows, 128);
+            }
+            launch_check();
+            return;
+        }
+        if (n_in == 2048 && rows >= 2048 && rows % 32 == 0 && (ncols == 2 || ncols == 3)) {
+            if (ncols == 2) {
+                launch_pdl(maca_i8row_smem<2, 4, 128, 64, 2>, dim3(unsigned(rows / 32)), dim3(128), 0, s,
+                           m.w[0], x, m.y[0], rows, 64);
+            } else {
+                launch_pdl(maca_i8row_smem<3, 4, 128, 64, 2>, dim3(unsigned(rows / 32)), dim3(128), 0, s,
+                           m.w[0], x, m.y[0], rows, 64);
+            }
+            launch_check();
+            return;
+        }
         constexpr int threads = 64;
         auto launch = [&](auto l, auto c) {
             constexpr int L = decltype(l)::value, C = decltype(c)::value;

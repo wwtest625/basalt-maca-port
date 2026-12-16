@@ -746,12 +746,53 @@ __global__ void __launch_bounds__(BLOCK_WARPS * 32) gr_down_maca_kernel(GrMulti 
     }
 }
 
-// One full stream per tile at T=1,2. Keep the shorter tile for longer windows.
+// 0-smem, 0-sync, 65-block (4 warps/block) bit-exact gr_down for MACA (C600-A):
+// xn (32 KB/tok) stays hot in L1/L2, eliminating shared-memory staging and barriers while
+// preserving the exact 32-lane dot8v and warp_sum accumulation order of gr_down_multi_kernel.
+template <int T>
+__global__ void __launch_bounds__(128) gr_down_maca_nosmem_kernel(GrMulti m) {
+    constexpr int BWARPS = 4;
+    constexpr int DBLOCKS = LR / BWARPS;
+    static_assert(LR % BWARPS == 0 && HC == BWARPS);
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const bool inject_block = int(blockIdx.x) == DBLOCKS;
+    if (inject_block && m.a[0].w_inject == nullptr) return;
+    const int row = inject_block ? warp : (int(blockIdx.x) * BWARPS + warp);
+    const uint16_t* weights = inject_block ? m.a[0].w_inject : m.a[0].w_down;
+    const uint4* w4 = reinterpret_cast<const uint4*>(weights + (size_t) row * D);
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+    pdl_wait();
+#pragma unroll 4
+    for (int j = lane; j < D / 8; j += 32) {
+        const uint4 wv = __ldg(w4 + j);
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float4* x4 = reinterpret_cast<const float4*>(m.xn + (size_t) k * D);
+            const float4 x0 = __ldg(x4 + j * 2);
+            const float4 x1 = __ldg(x4 + j * 2 + 1);
+            acc[k] += dot8v(wv, x0, x1);
+        }
+    }
+    float s[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) s[k] = warp_sum(acc[k]);
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        if (lane != k) continue;
+        if (inject_block) {
+            m.a[k].inject_out[row] = s[k];
+        } else {
+            const float x = s[k] / (float) HC;
+            m.a[k].lo[row] = x / (1.0f + __expf(-x));
+        }
+    }
+}
+
 template <int T>
 void launch_maca_short_down(const GrMulti& m, cudaStream_t st) {
-    constexpr int tile = T <= 2 ? N : H_TILE;
-    launch_pdl(gr_down_maca_kernel<T, WARPS, tile>, dim3(DOWN_BLOCKS + 1), dim3(THREADS),
-               (size_t) T * tile * sizeof(float), st, m);
+    launch_pdl(gr_down_maca_nosmem_kernel<T>, dim3(LR / 4 + 1), dim3(128), 0, st, m);
 }
 
 template <int MT>

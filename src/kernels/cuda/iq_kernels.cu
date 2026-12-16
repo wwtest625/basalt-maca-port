@@ -1929,6 +1929,195 @@ __global__ void __launch_bounds__(256) native_gu_rows2_kernel(const unsigned lon
         }
     }
 }
+#ifdef USE_MACA
+// Ultra-lean single-entry-per-group Wave64 gate/up kernel for T=1 (cap_entries <= 8).
+// Keeps VGPR count minimal by omitting the multi-token (e1-e0==2) register-heavy path.
+__global__ void __launch_bounds__(64) maca_unpacked_gu1_64_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+    float* __restrict__ gate, float* __restrict__ up) {
+    const int ng = *n_groups;
+    if (ng <= (int) gridDim.y) pdl_launch_dependents();
+    if (blockIdx.y >= ng) return;
+    const int warp = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
+    const int row0 = 2 * ((int) blockIdx.x * 2 + warp);
+    const bool is_up = row0 >= 512;
+    const int r0 = is_up ? row0 - 512 : row0;
+    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r0 * L.gu_row;
+    float* dst = is_up ? up : gate;
+    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
+        const uint8_t* wr0 = (const uint8_t*) grp_ptr[g] + w_off;
+        const uint8_t* wr1 = wr0 + L.gu_row;
+        const auto* w0 = reinterpret_cast<const int4*>(wr0);
+        const auto* w1 = reinterpret_cast<const int4*>(wr1);
+        const auto* ds0 = reinterpret_cast<const float*>(wr0 + 2048);
+        const auto* ds1 = reinterpret_cast<const float*>(wr1 + 2048);
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        const float sc = nvfp4_tail((const void*) grp_ptr[g], L)[is_up ? 1 : 0];
+        for (int e = e0; e < e1; ++e) {
+            const block_q8_1* x = xq + (size_t) ent_tok[e] * 64;
+            float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int k = lane + 32 * i;
+                const int4 q0 = w0[k];
+                const float d0 = ds0[k];
+                const int4 q1 = w1[k];
+                const float d1 = ds1[k];
+                const block_q8_1* y = x + (k >> 1);
+                const int* yq = reinterpret_cast<const int*>(y->qs) + 4 * (k & 1);
+                const float dx = __low2float(y->ds);
+                int i0 = ggml_cuda_dp4a(q0.x, yq[0], 0);
+                i0 = ggml_cuda_dp4a(q0.z, yq[2], i0);
+                i0 = ggml_cuda_dp4a(q0.y, yq[1], i0);
+                i0 = ggml_cuda_dp4a(q0.w, yq[3], i0);
+                int i1 = ggml_cuda_dp4a(q1.x, yq[0], 0);
+                i1 = ggml_cuda_dp4a(q1.z, yq[2], i1);
+                i1 = ggml_cuda_dp4a(q1.y, yq[1], i1);
+                i1 = ggml_cuda_dp4a(q1.w, yq[3], i1);
+                s0 += dx * d0 * (float) i0;
+                s1 += dx * d1 * (float) i1;
+            }
+            const float r_s0 = warp_sum(s0) * sc;
+            const float r_s1 = warp_sum(s1) * sc;
+            if (lane < 2) dst[(size_t) e * 512 + r0 + lane] = lane == 0 ? r_s0 : r_s1;
+        }
+    }
+}
+
+// Dedicated 64-thread (Wave64) unrolled gate/up kernel for unpacked NVFP4 2048x512 experts.
+// Avoids the #pragma unroll 1 guard needed by 4-bit packed decoding so all 4 int4 loads overlap in flight.
+// 2 rows per 32-lane warp (4 rows/block, 256 blocks/group); bitwise identical reduction order to native_gu_rows2_kernel.
+__global__ void __launch_bounds__(64) maca_unpacked_gu_64_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+    float* __restrict__ gate, float* __restrict__ up) {
+    const int ng = *n_groups;
+    if (ng <= (int) gridDim.y) pdl_launch_dependents();
+    if (blockIdx.y >= ng) return;
+    const int warp = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
+    const int row0 = 2 * ((int) blockIdx.x * 2 + warp);
+    const bool is_up = row0 >= 512;
+    const int r0 = is_up ? row0 - 512 : row0;
+    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r0 * L.gu_row;
+    float* dst = is_up ? up : gate;
+    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
+        const uint8_t* wr0 = (const uint8_t*) grp_ptr[g] + w_off;
+        const uint8_t* wr1 = wr0 + L.gu_row;
+        const auto* w0 = reinterpret_cast<const int4*>(wr0);
+        const auto* w1 = reinterpret_cast<const int4*>(wr1);
+        const auto* ds0 = reinterpret_cast<const float*>(wr0 + 2048);
+        const auto* ds1 = reinterpret_cast<const float*>(wr1 + 2048);
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        const float sc = nvfp4_tail((const void*) grp_ptr[g], L)[is_up ? 1 : 0];
+        if (e1 - e0 == 1) {
+            const block_q8_1* x = xq + (size_t) ent_tok[e0] * 64;
+            float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int k = lane + 32 * i;
+                const int4 q0 = w0[k];
+                const float d0 = ds0[k];
+                const int4 q1 = w1[k];
+                const float d1 = ds1[k];
+                const block_q8_1* y = x + (k >> 1);
+                const int* yq = reinterpret_cast<const int*>(y->qs) + 4 * (k & 1);
+                const float dx = __low2float(y->ds);
+                int i0 = ggml_cuda_dp4a(q0.x, yq[0], 0);
+                i0 = ggml_cuda_dp4a(q0.z, yq[2], i0);
+                i0 = ggml_cuda_dp4a(q0.y, yq[1], i0);
+                i0 = ggml_cuda_dp4a(q0.w, yq[3], i0);
+                int i1 = ggml_cuda_dp4a(q1.x, yq[0], 0);
+                i1 = ggml_cuda_dp4a(q1.z, yq[2], i1);
+                i1 = ggml_cuda_dp4a(q1.y, yq[1], i1);
+                i1 = ggml_cuda_dp4a(q1.w, yq[3], i1);
+                s0 += dx * d0 * (float) i0;
+                s1 += dx * d1 * (float) i1;
+            }
+            const float r_s0 = warp_sum(s0) * sc;
+            const float r_s1 = warp_sum(s1) * sc;
+            if (lane < 2) dst[(size_t) e0 * 512 + r0 + lane] = lane == 0 ? r_s0 : r_s1;
+            continue;
+        }
+        if (e1 - e0 == 2) {
+            const block_q8_1* xa = xq + (size_t) ent_tok[e0] * 64;
+            const block_q8_1* xb = xq + (size_t) ent_tok[e0 + 1] * 64;
+            float s0a = 0.0f, s0b = 0.0f, s1a = 0.0f, s1b = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int k = lane + 32 * i;
+                const int4 q0 = w0[k];
+                const float d0 = ds0[k];
+                const int4 q1 = w1[k];
+                const float d1 = ds1[k];
+                const block_q8_1* ya = xa + (k >> 1);
+                const block_q8_1* yb = xb + (k >> 1);
+                const int* yqa = reinterpret_cast<const int*>(ya->qs) + 4 * (k & 1);
+                const int* yqb = reinterpret_cast<const int*>(yb->qs) + 4 * (k & 1);
+                const float dxa = __low2float(ya->ds);
+                const float dxb = __low2float(yb->ds);
+                int i0a = ggml_cuda_dp4a(q0.x, yqa[0], 0);
+                i0a = ggml_cuda_dp4a(q0.z, yqa[2], i0a);
+                i0a = ggml_cuda_dp4a(q0.y, yqa[1], i0a);
+                i0a = ggml_cuda_dp4a(q0.w, yqa[3], i0a);
+                int i0b = ggml_cuda_dp4a(q0.x, yqb[0], 0);
+                i0b = ggml_cuda_dp4a(q0.z, yqb[2], i0b);
+                i0b = ggml_cuda_dp4a(q0.y, yqb[1], i0b);
+                i0b = ggml_cuda_dp4a(q0.w, yqb[3], i0b);
+                int i1a = ggml_cuda_dp4a(q1.x, yqa[0], 0);
+                i1a = ggml_cuda_dp4a(q1.z, yqa[2], i1a);
+                i1a = ggml_cuda_dp4a(q1.y, yqa[1], i1a);
+                i1a = ggml_cuda_dp4a(q1.w, yqa[3], i1a);
+                int i1b = ggml_cuda_dp4a(q1.x, yqb[0], 0);
+                i1b = ggml_cuda_dp4a(q1.z, yqb[2], i1b);
+                i1b = ggml_cuda_dp4a(q1.y, yqb[1], i1b);
+                i1b = ggml_cuda_dp4a(q1.w, yqb[3], i1b);
+                s0a += dxa * d0 * (float) i0a;
+                s0b += dxb * d0 * (float) i0b;
+                s1a += dxa * d1 * (float) i1a;
+                s1b += dxb * d1 * (float) i1b;
+            }
+            const float r0a = warp_sum(s0a) * sc, r0b = warp_sum(s0b) * sc;
+            const float r1a = warp_sum(s1a) * sc, r1b = warp_sum(s1b) * sc;
+            if (lane < 2) {
+                dst[(size_t) (e0 + lane) * 512 + r0] = lane == 0 ? r0a : r0b;
+                dst[(size_t) (e0 + lane) * 512 + r0 + 1] = lane == 0 ? r1a : r1b;
+            }
+            continue;
+        }
+        for (int e = e0; e < e1; ++e) {
+            const block_q8_1* x = xq + (size_t) ent_tok[e] * 64;
+            float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int k = lane + 32 * i;
+                const int4 q0 = w0[k];
+                const float d0 = ds0[k];
+                const int4 q1 = w1[k];
+                const float d1 = ds1[k];
+                const block_q8_1* y = x + (k >> 1);
+                const int* yq = reinterpret_cast<const int*>(y->qs) + 4 * (k & 1);
+                const float dx = __low2float(y->ds);
+                int i0 = ggml_cuda_dp4a(q0.x, yq[0], 0);
+                i0 = ggml_cuda_dp4a(q0.z, yq[2], i0);
+                i0 = ggml_cuda_dp4a(q0.y, yq[1], i0);
+                i0 = ggml_cuda_dp4a(q0.w, yq[3], i0);
+                int i1 = ggml_cuda_dp4a(q1.x, yq[0], 0);
+                i1 = ggml_cuda_dp4a(q1.z, yq[2], i1);
+                i1 = ggml_cuda_dp4a(q1.y, yq[1], i1);
+                i1 = ggml_cuda_dp4a(q1.w, yq[3], i1);
+                s0 += dx * d0 * (float) i0;
+                s1 += dx * d1 * (float) i1;
+            }
+            const float r_s0 = warp_sum(s0) * sc;
+            const float r_s1 = warp_sum(s1) * sc;
+            if (lane < 2) dst[(size_t) e * 512 + r0 + lane] = lane == 0 ? r_s0 : r_s1;
+        }
+    }
+}
+#endif
 
 // native_gu_multi_kernel with the group's activations in shared memory, kGuStageT entries at a time: a q8_1 block
 // is 9 words, so the lanes' block-strided reads fall in distinct banks instead of spanning ~9 cache lines per load.
@@ -3974,12 +4163,11 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     if (g_exp_phase != 2) {
 #ifdef USE_MACA
     if (L.gu_type == 40 && L.gu_row == maca_unpacked_layout().gu_row) {
-        if (gu_rows2_on() && cap_entries <= 16) {
-            const dim3 g2(512 / GU_ROWS, (unsigned) gy);
-            native_gu_rows2_kernel<kUnpackedGu, 128><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-        } else {
-            native_gu_multi_kernel<kUnpackedGu, false, 128><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-        }
+        const dim3 g64(256, (unsigned) gy);
+        if (cap_entries <= 8)
+            maca_unpacked_gu1_64_kernel<<<g64, 64, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else
+            maca_unpacked_gu_64_kernel<<<g64, 64, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else
 #endif
     if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only

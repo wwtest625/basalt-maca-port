@@ -3383,6 +3383,12 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
             launch_check();
             return;
         }
+        if (n_in == 2048 && rows >= 4096 && rows % 32 == 0 && ncols == 4) {
+            launch_pdl(maca_i8row_smem<4, 8, 256, 64, 2>, dim3(unsigned(rows / 32)), dim3(256), 0, s,
+                       m.w[0], x, m.y[0], rows, 64);
+            launch_check();
+            return;
+        }
         constexpr int threads = 64;
         auto launch = [&](auto l, auto c) {
             constexpr int L = decltype(l)::value, C = decltype(c)::value;

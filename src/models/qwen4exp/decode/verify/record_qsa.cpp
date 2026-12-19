@@ -375,12 +375,20 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     if ((st.kv_rot || st.kv_hybrid) && !chunk_attn && !gated_merge) fwht256_inplace_cuda(v_.attn_, (int64_t) n * NH, cs);   // back: H^-1 = H
     if (qhalf && !chunk_attn) cudaStreamWaitEvent(cs, v_.qev_[1], 0);
     if (gated_merge) {}   // the merge wrote attn32_
-    else if (qb) native_qsa_gate_apply(v_.attn_, v_.qfull_, v_.attn32_,
-                                  (int) (n * NH), (int) HD, cs);
-    else
-    for (int t = 0; t < T; ++t) {
-        native_qsa_gate_apply(v_.attn_ + t * NH * HD, v_.qfull_ + t * NH * 2 * HD, v_.attn32_ + t * NH * HD,
-                              (int) NH, (int) HD, cs);
+    else {
+#ifdef USE_MACA
+        native_qsa_gate_q8_1(v_.attn_, v_.qfull_, v_.xq_, (int) NH, (int) HD, n, cs);
+        attn_q8 = true;
+#else
+        if (qb) {
+            native_qsa_gate_apply(v_.attn_, v_.qfull_, v_.attn32_, (int) (n * NH), (int) HD, cs);
+        } else {
+            for (int t = 0; t < T; ++t) {
+                native_qsa_gate_apply(v_.attn_ + t * NH * HD, v_.qfull_ + t * NH * 2 * HD,
+                                      v_.attn32_ + t * NH * HD, (int) NH, (int) HD, cs);
+            }
+        }
+#endif
     }
     stamp(l, 14);
     PdlScope ps(pdl);   // after the gate kernel

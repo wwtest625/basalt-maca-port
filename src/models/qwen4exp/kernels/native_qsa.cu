@@ -23,6 +23,11 @@
 // SOFTWARE.
 
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
+#ifdef USE_MACA
+#include "basalt/maca/maca_compat.cuh"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
+#endif
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstddef>
@@ -64,15 +69,50 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
         output[col] = scale * input[col] * gamma[col];
 }
+__device__ __forceinline__ float gate_value(const float attn, const float raw) {
+    const float sigmoid = 1.0f / (1.0f + expf(-raw));
+    return attn * sigmoid;
+}
 __global__ void gate(const float* attn, const float* __restrict__ q_full, float* output,
                      int n_head, int head_dim) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= std::size_t(n_head) * head_dim) return;
     const std::size_t head = i / head_dim, channel = i % head_dim;
     const float raw = q_full[head * 2 * head_dim + head_dim + channel];
-    const float sigmoid = 1.0f / (1.0f + expf(-raw));
-    output[i] = attn[i] * sigmoid;
+    output[i] = gate_value(attn[i], raw);
 }
+#ifdef USE_MACA
+struct QsaQ81Block { half2 ds; int8_t qs[32]; };
+static_assert(sizeof(QsaQ81Block) == 36, "Q8_1 layout");
+static_assert(offsetof(QsaQ81Block, qs) == 4, "Q8_1 quantized-value offset");
+
+__device__ __forceinline__ float maca_warp_sum(float x) {
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1) x += basalt_shfl_xor(x, offset, 32);
+    return x;
+}
+__device__ __forceinline__ float maca_warp_max(float x) {
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1) x = fmaxf(x, basalt_shfl_xor(x, offset, 32));
+    return x;
+}
+__global__ void gate_q8_1(const float* attn, const float* __restrict__ q_full, QsaQ81Block* output,
+                          int head_dim, std::size_t total) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const std::size_t head = i / head_dim, channel = i % head_dim;
+    const float raw = q_full[head * 2 * head_dim + head_dim + channel];
+    const float gated = gate_value(attn[i], raw);
+    const float amax = maca_warp_max(fabsf(gated));
+    const float sum = maca_warp_sum(gated);
+    const float d = basalt::kernels::q8_1_finite(amax / 127.0f);
+    const int8_t q = basalt::kernels::q8_1_quant(gated, d, amax);
+    output[i / 32].qs[i % 32] = q;
+    if ((i & 31) == 0) output[i / 32].ds = basalt::kernels::q8_1_ds(d, sum);
+}
+#endif
 std::size_t elements(int cols, int rows) {
     if (cols <= 0 || rows <= 0 || std::uint64_t(cols) * rows > std::uint64_t(std::numeric_limits<int>::max()))
         throw std::invalid_argument("native QSA requires positive bounded dimensions");
@@ -120,4 +160,24 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
     gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
     check_launch();
 }
+#ifdef USE_MACA
+void native_qsa_gate_q8_1(const float* attn, const float* q_full, void* output,
+                          int n_head, int head_dim, int n_rows, void* stream) {
+    const auto row_size = elements(head_dim, n_head);
+    const auto count = elements(int(row_size), n_rows);
+    constexpr std::size_t block_bytes = sizeof(QsaQ81Block);
+    const auto output_bytes = count / 32 * block_bytes;
+    if (row_size % 32 != 0 || !stream || !valid(attn, count * sizeof(float)) ||
+        !valid(q_full, count * 2 * sizeof(float)) || !valid(output, output_bytes) ||
+        overlap(attn, count * sizeof(float), q_full, count * 2 * sizeof(float)) ||
+        overlap(attn, count * sizeof(float), output, output_bytes) ||
+        overlap(q_full, count * 2 * sizeof(float), output, output_bytes))
+        throw std::invalid_argument("native QSA fused gate/Q8_1 requires aligned disjoint buffers and 32-value rows");
+    constexpr int threads = 256;
+    const auto blocks = unsigned((count + threads - 1) / threads);
+    launch_pdl(gate_q8_1, dim3(blocks), dim3(threads), 0, static_cast<cudaStream_t>(stream),
+               attn, q_full, static_cast<QsaQ81Block*>(output), head_dim, count);
+    check_launch();
+}
+#endif
 } // namespace basalt::kernels

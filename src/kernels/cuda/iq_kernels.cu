@@ -2087,6 +2087,50 @@ __global__ void __launch_bounds__(64) maca_unpacked_gu_64_kernel(
             }
             continue;
         }
+        if (e1 - e0 == 3 || e1 - e0 == 4) {
+            const int n = e1 - e0;
+            const block_q8_1* x[4];
+            float s0[4] = {}, s1[4] = {};
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                if (c < n) x[c] = xq + (size_t) ent_tok[e0 + c] * 64;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int k = lane + 32 * i;
+                const int4 q0 = w0[k];
+                const float d0 = ds0[k];
+                const int4 q1 = w1[k];
+                const float d1 = ds1[k];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    if (c >= n) continue;
+                    const block_q8_1* y = x[c] + (k >> 1);
+                    const int* yq = reinterpret_cast<const int*>(y->qs) + 4 * (k & 1);
+                    const float dx = __low2float(y->ds);
+                    int i0 = ggml_cuda_dp4a(q0.x, yq[0], 0);
+                    i0 = ggml_cuda_dp4a(q0.z, yq[2], i0);
+                    i0 = ggml_cuda_dp4a(q0.y, yq[1], i0);
+                    i0 = ggml_cuda_dp4a(q0.w, yq[3], i0);
+                    int i1 = ggml_cuda_dp4a(q1.x, yq[0], 0);
+                    i1 = ggml_cuda_dp4a(q1.z, yq[2], i1);
+                    i1 = ggml_cuda_dp4a(q1.y, yq[1], i1);
+                    i1 = ggml_cuda_dp4a(q1.w, yq[3], i1);
+                    s0[c] += dx * d0 * (float) i0;
+                    s1[c] += dx * d1 * (float) i1;
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                if (c >= n) continue;
+                const float r_s0 = warp_sum(s0[c]) * sc;
+                const float r_s1 = warp_sum(s1[c]) * sc;
+                if (lane < 2) {
+                    dst[(size_t) (e0 + c) * 512 + r0] = r_s0;
+                    dst[(size_t) (e0 + c) * 512 + r0 + 1] = r_s1;
+                }
+            }
+            continue;
+        }
         for (int e = e0; e < e1; ++e) {
             const block_q8_1* x = xq + (size_t) ent_tok[e] * 64;
             float s0 = 0.0f, s1 = 0.0f;
@@ -2925,7 +2969,8 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
 // unrolled (NVFP4: 72 at n_ff 1152, 32 at n_ff 512; Q8_0 / MXFP8: 144 at n_ff 1152).
 constexpr int kDownSub8Calls = 72;
 constexpr int kDownSub8Rows = 32;
-template<int TD, bool DEP = false, int KC = TD == 40 ? kDownSub8Calls : (TD == 8 || TD == 46) ? 144 : 0>
+template<int TD, bool DEP = false, int KC = TD == 40 ? kDownSub8Calls : (TD == 8 || TD == 46) ? 144 : 0,
+         int NC = GRP_NC>
 __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
@@ -2955,8 +3000,8 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
-        for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e);
+        for (int e = e0; e < e1; e += NC) {
+            const int n = min(NC, e1 - e);
             if (n == 1) {
                 const int off1[1] = { e * hb };
                 float s1[1];
@@ -2970,18 +3015,14 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
                 tail_scale<TD>(s2, sc);
                 if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
             } else {
-                int off[GRP_NC];
+                int off[NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
-#ifdef USE_MACA
-                float s[GRP_NC] = {};
-#else
-                float s[GRP_NC];
-#endif
-                row_dot_sub8<TD, GRP_NC, false, kSub8Kc>(wr, hq, off, n, K, t, s);
+                for (int c = 0; c < NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
+                float s[NC];
+                row_dot_sub8<TD, NC, false, kSub8Kc>(wr, hq, off, n, K, t, s);
                 tail_scale<TD>(s, sc);
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c)
+                for (int c = 0; c < NC; ++c)
                     if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
             }
         }
@@ -4242,7 +4283,12 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 #ifdef USE_MACA
     if (L.gu_type == 40 && L.gu_row == maca_unpacked_layout().gu_row) {
         const dim3 g8(2048 / kDownSub8Rows, (unsigned) gy);
-        native_down_sub8_kernel<kUnpackedDown, false, 32><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        if (cap_entries <= 8)
+            native_down_sub8_kernel<kUnpackedDown, false, 32, 1><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (cap_entries <= 32)
+            native_down_sub8_kernel<kUnpackedDown, false, 32, 4><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else
+            native_down_sub8_kernel<kUnpackedDown, false, 32><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         check("native_expert_grouped/unpacked down");
         return;
     }

@@ -148,7 +148,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     const int n_ids = __ldg(step + kStepWidth);
 #ifdef USE_MACA
-    const int slot = (kvh * n_chunks + chunk) * Split + group;
+    const int slot = kvh * n_chunks + chunk;
+    const int head0 = group * G;
 #else
     const int chunk = blockIdx.x, kvh = blockIdx.y;
     const int slot = kvh * n_chunks + chunk;
@@ -157,7 +158,15 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     const int c0 = chunk * CHUNK;
     const int n_here = min(CHUNK, n_ids - c0);
     if (n_here <= 0) {
+#ifdef USE_MACA
+        if (t < G) {
+            const int h = head0 + t;
+            part_m[slot * (G * Split) + h] = -FLT_MAX;
+            part_l[slot * (G * Split) + h] = 0.0f;
+        }
+#else
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+#endif
         return;
     }
     for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
@@ -201,7 +210,16 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         sp[h][lane] = ea;
         sp[h][lane + 32] = eb;
         const float l = warp_sum(ea + eb);
-        if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
+        if (lane == 0) {
+#ifdef USE_MACA
+            const int out_h = head0 + h;
+            part_m[slot * (G * Split) + out_h] = m;
+            part_l[slot * (G * Split) + out_h] = l;
+#else
+            part_m[slot * G + h] = m;
+            part_l[slot * G + h] = l;
+#endif
+        }
     }
     __syncthreads();
     // values: thread t owns dimension t for all 12 heads.
@@ -255,7 +273,13 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
     }
 #pragma unroll
-    for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
+    for (int h = 0; h < G; ++h) {
+#ifdef USE_MACA
+        part_acc[((size_t) slot * (G * Split) + head0 + h) * HD + t] = acc[h];
+#else
+        part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
+#endif
+    }
 }
 
 #ifdef USE_MACA
@@ -267,22 +291,19 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* q, Qsa
                                                              QsaSegTable tab = {}) {
     if constexpr (SEG) p = tab.slots[tab.rows[blockIdx.z].slot].pools();
     if constexpr (KV_MODE == 0 && G == 8 && !SEG) {
-        if (cap > 0 && gridDim.z <= 3) {
-            // On graph replay the live width is device-side. Use spare chunk blocks for independent groups of heads.
+        if (cap > 0 && gridDim.z <= 3 && gridDim.x >= n_chunks * 4) {
+            // Split the independent query heads over blocks while preserving each head's arithmetic order.
             const int width = step[blockIdx.z * kStepCount + kStepWidth];
             const int live = min(n_chunks, (width + CHUNK - 1) / CHUNK);
-            if (live * 4 <= n_chunks) {
-                if (blockIdx.x < live * 4)
+            if (live <= 0) return;
+            if (live * (int) gridDim.z <= 32) {
+                if (blockIdx.x < live * 4) {
                     maca_attn_chunk<0, 4>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
                                           n_chunks, cap, scratch_stride);
+                }
                 return;
             }
-            if (live * 2 <= n_chunks) {
-                if (blockIdx.x < live * 2)
-                    maca_attn_chunk<0, 2>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
-                                          n_chunks, cap, scratch_stride);
-                return;
-            }
+            if (blockIdx.x >= live) return;
         }
     }
     maca_attn_chunk<KV_MODE, 1>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
@@ -349,7 +370,13 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
-    const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+    const dim3 grid(
+#ifdef USE_MACA
+        kv_mode == 0 && G == 8 && n_q <= 3 ? (unsigned) (n_chunks * 4) : (unsigned) n_chunks,
+#else
+        (unsigned) n_chunks,
+#endif
+        (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
     if (kv_mode == 7)
         ATTN_CHUNK(7)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,

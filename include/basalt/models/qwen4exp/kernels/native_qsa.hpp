@@ -1,4 +1,7 @@
 #pragma once
+#ifdef USE_MACA
+#include <cstddef>
+#endif
 
 namespace basalt::kernels {
 
@@ -23,6 +26,9 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
                            int n_head, int head_dim, void* stream);
 
 #ifdef USE_MACA
+// Zero the backed rows of one tenant in a shared KV or indexer range.
+void maca_qsa_zero_rows(void* base, std::size_t pitch, std::size_t width, std::size_t rows, void* stream);
+
 // Apply the QSA gate and write the resulting rows directly as Q8_1 blocks.
 void native_qsa_gate_q8_1(const float* attn, const float* q_full, void* output,
                           int n_head, int head_dim, int n_rows, void* stream);

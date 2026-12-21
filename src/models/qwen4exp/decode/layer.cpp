@@ -565,8 +565,13 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // an array of `row` bytes a row: contiguous, or a tenant of the session's range (one page's bytes every page_mul pages')
     const auto clear = [&](void* at, size_t row) {
         if (st.page_mul > 1 && st.kv_group != nullptr)
+#ifdef USE_MACA
+            basalt::kernels::maca_qsa_zero_rows(at, (size_t) st.page_mul * s.n_head_kv * s.page_size * row,
+                                               (size_t) s.n_head_kv * s.page_size * row, (size_t) pages, cs);
+#else
             cudaMemset2DAsync(at, (size_t) st.page_mul * s.n_head_kv * s.page_size * row, 0, (size_t) s.n_head_kv * s.page_size * row,
                               (size_t) pages, cs);
+#endif
         else cudaMemsetAsync(at, 0, rows * row, cs);
     };
     if (st.kv_hybrid) {
@@ -598,7 +603,12 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const KvArena* pooled_in = st.idx_pooled_stride != s.idx_dim ? st.kv_group : st.kv_arena;   // the range backing them
     const int64_t pooled_rows =
         pooled_in != nullptr ? std::min(st.idx_pooled_rows, pooled_in->cells() / s.idx_block + 2) : st.idx_pooled_rows;
+#ifdef USE_MACA
+    basalt::kernels::maca_qsa_zero_rows(st.idx_pooled, (size_t) st.idx_pooled_stride * 4, (size_t) s.idx_dim * 4,
+                                       (size_t) pooled_rows, cs);
+#else
     cudaMemset2DAsync(st.idx_pooled, (size_t) st.idx_pooled_stride * 4, 0, (size_t) s.idx_dim * 4, (size_t) pooled_rows, cs);
+#endif
 }
 
 namespace {

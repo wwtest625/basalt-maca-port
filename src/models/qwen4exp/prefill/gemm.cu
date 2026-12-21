@@ -420,18 +420,28 @@ bool Gemm::prepare_handle(std::string& err) {
     }
     const int64_t kWarmMax = warm_t.back();
     const size_t wb = (size_t) std::max(N16 * K16, HD * E) * 2, xb = (size_t) kWarmMax * std::max(K16, E) * 2,
-                 yb = (size_t) kWarmMax * std::max(N16, HD) * 4, wsb = 32u << 20;
+                 yb = (size_t) kWarmMax * std::max(N16, HD) * 4;
+#ifdef USE_MACA
+    // mcBLAS rejects SetWorkspace(nullptr, 0). Keep its default workspace during warm-up
+    // so the prepared handle cannot retain a pointer into the temporary allocation.
+    constexpr size_t wsb = 0;
+#else
+    constexpr size_t wsb = 32u << 20;
+#endif
     uint8_t* tmp = nullptr;
     if (cudaMalloc((void**) &tmp, wb + xb + yb + wsb) != cudaSuccess) {
         (void) cudaGetLastError();
         return true;   // no room for the warm-up: the first prompt pays the loads
     }
     cublasHandle_t h = g_prepared[dev];
-    void *W = tmp, *X = tmp + wb, *ws = tmp + wb + xb + yb;
+    void *W = tmp, *X = tmp + wb;
     float* Y = (float*) (tmp + wb + xb);
     const float alpha = 1.0f, beta = 0.0f;
     cudaMemset(tmp, 0, wb + xb);
+#ifndef USE_MACA
+    void* ws = tmp + wb + xb + yb;
     note(cublasSetWorkspace(h, ws, wsb), "cublasSetWorkspace");
+#endif
     note(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N16, (int) T16, (int) K16, &alpha, W, CUDA_R_16F, (int) K16, X,
                       CUDA_R_16F, (int) K16, &beta, Y, CUDA_R_32F, (int) N16, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
          "cublasGemmEx f16 warm-up");
@@ -441,7 +451,9 @@ bool Gemm::prepare_handle(std::string& err) {
                               CUDA_R_16BF, (int) E, &beta, Y, CUDA_R_32F, (int) n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                  "cublasGemmEx bf16 warm-up");
     cudaDeviceSynchronize();
+#ifndef USE_MACA
     note(cublasSetWorkspace(h, nullptr, 0), "cublasSetWorkspace");
+#endif
     cudaFree(tmp);
     // the warm-up is best-effort, as its malloc path is: an error it left set would fail the first read's next drain
     (void) cudaGetLastError();

@@ -82,6 +82,11 @@ __global__ void gate(const float* attn, const float* __restrict__ q_full, float*
     output[i] = gate_value(attn[i], raw);
 }
 #ifdef USE_MACA
+__global__ void zero_rows(uint8_t* base, size_t pitch, size_t width, size_t rows) {
+    for (size_t row = blockIdx.x; row < rows; row += gridDim.x)
+        for (size_t i = threadIdx.x; i < width; i += blockDim.x) base[row * pitch + i] = 0;
+}
+
 struct QsaQ81Block { half2 ds; int8_t qs[32]; };
 static_assert(sizeof(QsaQ81Block) == 36, "Q8_1 layout");
 static_assert(offsetof(QsaQ81Block, qs) == 4, "Q8_1 quantized-value offset");
@@ -161,6 +166,15 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
     check_launch();
 }
 #ifdef USE_MACA
+void maca_qsa_zero_rows(void* base, size_t pitch, size_t width, size_t rows, void* stream) {
+    // mcMemset2DAsync validates the entire span against the first VMM allocation.
+    // Device stores instead follow each mapping of the contiguous virtual range.
+    if (!rows || !width) return;
+    const unsigned blocks = rows > 65535 ? 65535 : (unsigned) rows;
+    zero_rows<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(static_cast<uint8_t*>(base), pitch, width, rows);
+    check_launch();
+}
+
 void native_qsa_gate_q8_1(const float* attn, const float* q_full, void* output,
                           int n_head, int head_dim, int n_rows, void* stream) {
     const auto row_size = elements(head_dim, n_head);

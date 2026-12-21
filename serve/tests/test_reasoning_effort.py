@@ -16,6 +16,7 @@ from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
 from serve.models.ernie55 import Ernie55
 from serve.models.mistral5 import Mistral5
 from serve.models.gemma4 import Gemma4
+from serve.models.muse_glimmer import MuseGlimmer
 from serve.models.glm5next import Glm5Next
 from serve.models.hy4flash import Hy4Flash
 from serve.models.inkling2 import Inkling2
@@ -131,6 +132,7 @@ def dialect_services(effort=None):
         ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
         ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")),
         ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
+        ("muse_glimmer", MuseGlimmer(), "{{ reasoning_effort | default('xhigh', true) }}<|start|>assistant"),
         ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")))]
 
 

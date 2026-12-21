@@ -911,6 +911,15 @@ def main():
         convert_bf16(a)
         return
     src_arch = source_architecture(Path(a.gguf[0]))
+    if src_arch == "muse-glimmer":
+        import muse_glimmer
+        if len(a.gguf) != 1 or a.mmproj or a.sections_from or a.mtp_source or a.drafter or a.dspark:
+            ap.error("Muse Glimmer takes one text GGUF")
+        try:
+            muse_glimmer.build(Path(a.gguf[0]), a.out, a.name, a.dry_run, a.force, export_tokenizer, fingerprint)
+        except (ValueError, OSError) as exc:
+            die(str(exc))
+        return
     if src_arch in ("inkling2_loop", "inkling2"):
         if a.dry_run:
             ap.error("--dry-run is not supported for inkling2 GGUF conversions")

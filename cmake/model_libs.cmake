@@ -273,6 +273,15 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_MODEL_MUSE_GLIMMER)
+  add_library(muse_glimmer_kernels STATIC src/models/muse_glimmer/kernels.cu)
+  target_include_directories(muse_glimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(muse_glimmer_kernels PUBLIC kernels ${_gpu_runtime_target})
+  add_library(model_muse_glimmer STATIC src/models/muse_glimmer/adapter.cpp)
+  target_include_directories(model_muse_glimmer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(model_muse_glimmer PUBLIC model tokenizer engine_session session_core muse_glimmer_kernels core warnings)
+endif()
+
 if(BASALT_MODEL_GEMMA4)
 add_library(gemma4_kernels STATIC src/models/gemma4/kernels/attn.cu src/models/gemma4/kernels/attn_mma.cu
   src/models/gemma4/kernels/glue.cu)

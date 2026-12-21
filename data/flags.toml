@@ -61,7 +61,7 @@ ple-inflight.doc = {type = "integer, at least 1", default = "256", text = "Qwen4
 ple-delay-us.flag = {value = "U", type = "f64", default = 0.0, models = ["qwen4exp"]}
 ple-delay-us.help = "fault injection: each row read completes no earlier than U us"
 ple-delay-us.doc = {binary = "engine", default = "0", text = "Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory)."}
-kv.flag = {value = "FORMAT", type = "string", models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "mistral5"]}
+kv.flag = {value = "FORMAT", type = "string", models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "mistral5", "muse_glimmer"]}
 kv.help = [
   {usage = "--kv fp16|int8", text = "KV storage: int8 codes + fp16 scale per 64 values, half the\nVRAM; default fp16"},
   {usage = "--kv nvfp4", text = "4-bit K/V: E2M1 codes + an E4M3 scale per 16 values, K after a Hadamard\nrotation; about half of int8's memory, one card"},

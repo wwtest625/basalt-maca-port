@@ -122,10 +122,16 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
 // Branch free: the byte converts in both halves, its magnitude kept (bit 7 is E4M3's sign), and 0x7F's NaN becomes 0 in
 // the max with 0 (max takes the other operand of a NaN).
 __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
+#ifdef USE_MACA
+    x &= 127;
+    const __half2 pair = nv4_scale_pair(x == 127 ? 0 : x * 257);
+    return *reinterpret_cast<const uint32_t*>(&pair);
+#else
     uint32_t d;
     asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
     return d;
+#endif
 }
 // MXFP8's UE8M0 block scale (0xFF as 0, 0 as 2^-127)
 __device__ __forceinline__ float ue8m0_f32(uint32_t u) {

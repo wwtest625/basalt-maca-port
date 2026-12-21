@@ -20,6 +20,7 @@ inline constexpr int kCudaCCMinor = kCudaCC % 10;
 /// Whether a card of compute capability major.minor runs this build's main kernels.
 #ifdef USE_MACA
 inline constexpr bool cuda_cc_is_ours(int major, int /*minor*/) { return major >= 1; }
+inline constexpr bool cuda_cc_peer_compiled(int major, int minor) { return cuda_cc_is_ours(major, minor); }
 
 /// "maca", for messages.
 inline std::string cuda_cc_name() { return "maca"; }

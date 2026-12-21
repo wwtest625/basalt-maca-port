@@ -479,8 +479,10 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
                     const size_t moff0 = a.is_down ? (size_t) d0.down_off : (size_t) m * (size_t) d0.up_off;
                     const char* t0 = (const char*) (a.grp_ptr[blockIdx.y] + moff0) +
                                      ((size_t) (band >> 1) * (size_t) kt_n * (size_t) n0) * sizeof(uint32_t);
+#ifndef USE_MACA
                     for (int o = 128 * threadIdx.x; o < kt_n * n0 * 4; o += 128 * blockDim.x)
                         asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+#endif
                 }
             }
         }

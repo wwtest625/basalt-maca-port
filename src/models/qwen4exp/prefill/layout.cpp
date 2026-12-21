@@ -177,6 +177,10 @@ const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
         MmqPlan p;
         const auto& lay = basalt::kernels::cpu::expert_layout();
+        // Prefill::peer_memory calls mmq_plan() during cache sizing before sync_dims(g) updates N/FF.
+        const auto& sh = basalt::models::qwen4exp::active_shape();
+        const int64_t plan_n = sh.embd;
+        const int64_t plan_ff = lay.native && !lay.fmt.empty() ? lay.fmt[0].n_ff : sh.ff;
 #ifdef USE_MACA
         // TODO(MACA-ACCURACY): MMQ / fused MoE paths use scalar pseudo-MMA or NVFP4 stubs on MACA.
         // Disable MMQ at the source so mmq_plan().any == false and p.fallback == true: buffer
@@ -184,10 +188,6 @@ const MmqPlan& mmq_plan() {
         // grouped fp16 path through Gemm::f16 (real mcBLAS).
         const bool on = false;
 #else
-        // Prefill::peer_memory calls mmq_plan() during cache sizing before sync_dims(g) updates N/FF.
-        const auto& sh = basalt::models::qwen4exp::active_shape();
-        const int64_t plan_n = sh.embd;
-        const int64_t plan_ff = lay.native && !lay.fmt.empty() ? lay.fmt[0].n_ff : sh.ff;
         const bool on = mmq::built();
 #endif
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;

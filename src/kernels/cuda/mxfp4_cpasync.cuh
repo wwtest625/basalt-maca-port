@@ -14,17 +14,25 @@ namespace basalt::kernels {
 namespace {
 
 __device__ __forceinline__ void mxfp4_cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
+#ifdef USE_MACA
+    basalt_cp16(smem_ptr, glob_ptr);
+#else
     const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(glob_ptr));
+#endif
 }
 
 __device__ __forceinline__ void mxfp4_cp_async_commit() {
+#ifndef USE_MACA
     asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
 }
 
 template<int N>
 __device__ __forceinline__ void mxfp4_cp_async_wait() {
+#ifndef USE_MACA
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+#endif
 }
 
 struct Mxfp4Q8Half {
@@ -295,7 +303,11 @@ __global__ void __launch_bounds__(256, 4) native_gu_mxfp4_cpasync_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
     NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up) {
+#ifdef USE_MACA
+    alignas(16) __shared__ uint8_t sw[8 * 2 * 544];
+#else
     __shared__ alignas(16) uint8_t sw[8 * 2 * 544];
+#endif
     mxfp4_gu_cpasync_stage(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), static_cast<int>(gridDim.y),
                            static_cast<int>(threadIdx.x >> 5), static_cast<int>(threadIdx.x & 31), sw, grp_ptr,
                            grp_start, n_groups, ent_tok, xq, L, gate, up);
@@ -306,7 +318,11 @@ __global__ void __launch_bounds__(256, 4) native_down_mxfp4_cpasync_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst, const block_q8_1* __restrict__ hq,
     NativeExpertLayout L, float* __restrict__ out) {
+#ifdef USE_MACA
+    alignas(16) __shared__ uint8_t sw[8 * 2 * NFF_BLKS * 17];
+#else
     __shared__ alignas(16) uint8_t sw[8 * 2 * NFF_BLKS * 17];
+#endif
     mxfp4_down_cpasync_stage<NFF_BLKS, DEP>(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
                                             static_cast<int>(gridDim.y), static_cast<int>(threadIdx.x >> 5),
                                             static_cast<int>(threadIdx.x & 31), sw, grp_ptr, grp_start, n_groups,
@@ -360,7 +376,11 @@ __global__ void __launch_bounds__(256) native_gu_mxfp4_pair24_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
     NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up) {
+#ifdef USE_MACA
+    alignas(16) __shared__ uint8_t sw[GU_ROWS * 816];
+#else
     __shared__ alignas(16) uint8_t sw[GU_ROWS * 816];
+#endif
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int ng = *n_groups;
     if (ng <= (int) gridDim.y) pdl_launch_dependents();   // one pass of groups, as native_gu_multi_kernel<.., KC>

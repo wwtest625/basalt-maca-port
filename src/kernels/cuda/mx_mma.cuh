@@ -56,6 +56,34 @@ __device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#ifdef USE_MACA
+// Reconstruct the m16n8k16 row/column fragments within each 32-lane half-wave.
+template<bool BF>
+__device__ __forceinline__ float unpack16(uint32_t word, int i) {
+    const unsigned short bits = word >> (16 * i);
+    if constexpr (BF) return __uint_as_float(unsigned(bits) << 16);
+    return __half2float(__ushort_as_half(bits));
+}
+template<bool BF>
+__device__ __forceinline__ void maca_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
+    const int lane = (threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)) & 31;
+    for (int j = 0; j < 4; ++j) {
+        float acc = c[j];
+        for (int k = 0; k < 8; ++k) {
+            const auto av = __shfl(a[2 * (k / 4) + j / 2], (lane & ~3) + k % 4, 32);
+            const auto bv = __shfl(k < 4 ? b0 : b1, ((lane & 3) * 2 + j % 2) * 4 + k % 4, 32);
+            for (int i = 0; i < 2; ++i) acc = fmaf(unpack16<BF>(av, i), unpack16<BF>(bv, i), acc);
+        }
+        d[j] = acc;
+    }
+}
+__device__ __forceinline__ void mma_f16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
+    maca_k16<false>(d, a, b0, b1, c);
+}
+__device__ __forceinline__ void mma_bf16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
+    maca_k16<true>(d, a, b0, b1, c);
+}
+#else
 /// d = a b + c on mma.m16n8k16 with f16 operands and fp32 accumulation.
 __device__ __forceinline__ void mma_f16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
@@ -68,6 +96,7 @@ __device__ __forceinline__ void mma_bf16_k16(float (&d)[4], const uint32_t (&a)[
         : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
 }
+#endif
 #endif
 
 }  // namespace basalt::kernels::mxmma

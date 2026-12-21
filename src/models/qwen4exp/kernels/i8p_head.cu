@@ -35,6 +35,7 @@ struct VScratch {   // the screen's last block clears the histogram and the coun
     unsigned done;
 };
 
+#ifndef USE_MACA
 // prefill/i8_gemm's epilogue (i8_value): the int32 sum, then the token's scale, then the row's
 __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return __fmul_rn(__fmul_rn((float) acc, sa), sw); }
 
@@ -339,6 +340,7 @@ void grids(int& screen, int& rows) {
     rows = g[dev][1];
 }
 
+#endif
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -347,6 +349,7 @@ void check(const char* what) {
     }
 }
 
+#ifndef USE_MACA
 struct Act {
     const int8_t* codes;
     const float* scales;
@@ -355,11 +358,13 @@ Act act_of(const void* x_key, int n_in, int ncols) {
     const void* p = w8a8_act(x_key, n_in, ncols);
     return Act{static_cast<const int8_t*>(p), basalt::prefill::i8::plane_scales(const_cast<void*>(p), ncols, n_in)};
 }
+#endif
 const float* row_scales(const void* planes, int n_out) {
     return basalt::prefill::i8::plane_scales(const_cast<void*>(planes), n_out, i8p::kIn);
 }
 
 // the exact pass over n_rows rows (ids, or every row), or with k the screen and the listed rows
+#ifndef USE_MACA
 template <int NC>
 void launch(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int ld, const int32_t* ids, const int* k,
             VScratch* vs, cudaStream_t s) {
@@ -437,6 +442,7 @@ __global__ void __launch_bounds__(NT) i8p_pack_kernel(uint8_t* __restrict__ w, i
     }
 }
 
+#endif
 void need(bool ok, const char* who, int n_in, int n_out, int ncols) {
     if (!ok) {
         basalt::log::error("basalt", "%s: unsupported shape (n_in %d, n_out %d, ncols %d)", who, n_in, n_out, ncols);
@@ -451,12 +457,20 @@ bool i8p_supported(int n_in) { return n_in == i8p::kIn; }
 void i8p_pack(void* plane, int n_in, int64_t n, void* stream) {
     need(i8p_supported(n_in), "i8p_pack", n_in, (int) n, 0);
     if (n <= 0) return;
+#ifndef USE_MACA
     i8p_pack_kernel<<<(unsigned) ((n + WPB - 1) / WPB), NT, 0, (cudaStream_t) stream>>>((uint8_t*) plane, n);
     check("i8p_pack");
+#endif
 }
 
 void i8p_head(const void* planes, int n_in, int n_out, const void* x_key, int ncols, float* y, void* stream) {
     need(i8p_supported(n_in) && n_out > 0 && ncols >= 1 && planes && y, "i8p_head", n_in, n_out, ncols);
+#ifdef USE_MACA
+    // Keep contiguous codes for the Wave64 head and the wide mcBLAS path.
+    const basalt::prefill::i8::Segment seg{planes, n_out, y, n_out};
+    basalt::prefill::i8::gemm_segmented(&seg, 1, n_in, w8a8_act(x_key, n_in, ncols), ncols,
+                                        basalt::prefill::i8::Epilogue::Store, stream);
+#else
     const Act x = act_of(x_key, n_in, ncols);
     if (ncols <= kCols)
         launch_cols((const uint8_t*) planes, row_scales(planes, n_out), x, y, n_out, n_out, nullptr, ncols, nullptr, nullptr,
@@ -466,6 +480,7 @@ void i8p_head(const void* planes, int n_in, int n_out, const void* x_key, int nc
         basalt::prefill::i8::gemm_segmented(&seg, 1, n_in, w8a8_act(x_key, n_in, ncols), ncols,
                                             basalt::prefill::i8::Epilogue::Store, stream);
     }
+#endif
     check("i8p_head");
 }
 
@@ -473,8 +488,14 @@ void i8p_head_rows(const void* planes, int n_in, int n_out, const int32_t* ids, 
                    float* y, void* stream) {
     need(i8p_supported(n_in) && n_out > 0 && n_rows > 0 && ncols >= 1 && ncols <= kCols && planes && ids && y,
          "i8p_head_rows", n_in, n_out, ncols);
+#ifdef USE_MACA
+    const basalt::prefill::i8::Segment seg{planes, n_rows, y, n_rows, row_scales(planes, n_out), false, ids};
+    basalt::prefill::i8::gemm_segmented(&seg, 1, n_in, w8a8_act(x_key, n_in, ncols), ncols,
+                                        basalt::prefill::i8::Epilogue::Store, stream);
+#else
     launch_cols((const uint8_t*) planes, row_scales(planes, n_out), act_of(x_key, n_in, ncols), y, n_rows, n_rows, ids,
                 ncols, nullptr, nullptr, (cudaStream_t) stream);
+#endif
     check("i8p_head_rows");
 }
 
@@ -486,9 +507,13 @@ void i8p_vhead(const void* planes, int n_in, int n_out, const void* x_key, int n
     need(i8p_supported(n_in) && n_out > 0 && ncols >= 1 && ncols <= kCols && planes && y &&
              k && scratch,
          "i8p_vhead", n_in, n_out, ncols);
+#ifdef USE_MACA
+    i8p_head(planes, n_in, n_out, x_key, ncols, y, stream);
+#else
     launch_cols((const uint8_t*) planes, row_scales(planes, n_out), act_of(x_key, n_in, ncols), y, n_out, n_out, nullptr,
                 ncols, k, (VScratch*) scratch, (cudaStream_t) stream);
     check("i8p_vhead");
+#endif
 }
 
 }  // namespace basalt::kernels

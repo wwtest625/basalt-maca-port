@@ -694,7 +694,6 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     validate_pointer(y);
     validate_stream(stream);
     const auto* codes = static_cast<const int8_t*>(weights);
-    if (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
 #ifdef USE_MACA
     static const int max_nc = []() {
         const char* env = std::getenv("BASALT_MACA_I8ROW_MAX_NC");
@@ -706,8 +705,9 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     }();
     if (ncols <= max_nc && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
 #else
-        const I8RowMat m{weights, y, n_out};
+    if (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
 #endif
+        const I8RowMat m{weights, y, n_out};
         native_i8row_mmvq_multi(&m, 1, x_q8_1, n_in, ncols, stream);
         return;
     }

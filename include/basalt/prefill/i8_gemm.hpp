@@ -36,6 +36,9 @@ struct Segment {
     /// The weight is the int8 head held as bit planes (kernels/i8p.cuh, n_in 2048): the tile product decodes them (the
     /// same codes and bits); the few-token form does not take them.
     bool planes = false;
+#ifdef USE_MACA
+    const int32_t* row_ids = nullptr;  // MTP's shortlist in the contiguous INT8 head
+#endif
 };
 constexpr int kMaxSegments = 5;
 /// dst[t][r] (=, or += with Add) = s_a[t] s_w[r] sum_k W[r][k] A[t][k], for t < tokens, for up to kMaxSegments weights

@@ -8,6 +8,24 @@
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
+#ifdef USE_MACA
+#include <cstdlib>
+namespace basalt::kernels::moe {
+// MACA uses native grouped experts. Never dispatch NVIDIA's TMA pipeline.
+bool tile_layout_ok(const NativeExpertLayout&) { return false; }
+size_t tile_row_bytes(int64_t n_embd) { return (size_t) n_embd * 2; }
+[[noreturn]] static void unsupported_tile() {
+    basalt::log::error("basalt", "TMA expert tiles are unavailable on MACA");
+    std::abort();
+}
+void gate_up_tile(const Experts&, const TilePlan&, const float*, int, uint16_t*, uint16_t*, void*) { unsupported_tile(); }
+void down_tile(const Experts&, const TilePlan&, const uint16_t*, float*, void*) { unsupported_tile(); }
+void rows_xh(const NativeExpertLayout&, const float*, int, uint16_t*, const void*, void*, int, void*) { unsupported_tile(); }
+void gate_up_layout(const NativeExpertLayout&, int, const TilePlan&, const uint16_t*, uint16_t*, void*) { unsupported_tile(); }
+void down_layout(const NativeExpertLayout&, int, const TilePlan&, const uint16_t*, float*, void*) { unsupported_tile(); }
+void warm_layout(const NativeExpertLayout&, int, const TilePlan&, uint16_t*, uint16_t*, float*, void*) { unsupported_tile(); }
+}  // namespace basalt::kernels::moe
+#else
 #include "kernels/cuda/expert_tma.cuh"
 
 #include <cuda_bf16.h>
@@ -430,3 +448,4 @@ void warm_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, u
 }
 
 }  // namespace basalt::kernels::moe
+#endif

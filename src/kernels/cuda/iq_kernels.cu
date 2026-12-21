@@ -69,7 +69,7 @@ __global__ void unpack_nvfp4_rows(const uint8_t* packed, size_t stride, const un
     uint8_t* dst = expanded + expert * U.bytes;
     const int r = blockIdx.x, k = threadIdx.x;
     if (r == 0 && k < 4)
-        reinterpret_cast<float*>(dst + U.bytes - kNvfp4Tail)[k] = nvfp4_tail(src, L)[k];
+        reinterpret_cast<float*>(dst + U.bytes - cpu::kNvfp4Tail)[k] = nvfp4_tail(src, L)[k];
     const bool down = r >= 1024;
     const int width = down ? 512 : 2048;
     if (k >= width / 16) return;

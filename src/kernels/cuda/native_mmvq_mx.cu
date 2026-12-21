@@ -73,10 +73,14 @@ int device_sms(cudaStream_t stream) {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
+#ifdef USE_MACA
+    return __ldg(static_cast<const uint4*>(p));
+#else
     uint4 v;
     asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
+#endif
 }
 
 // Read-only weight load for MXFP8: wide blocks (16 or 32 warps, >= 4 superblocks per step) add a 256B L2 prefetch
@@ -84,6 +88,9 @@ __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
 // blocks keep plain __ldg to avoid L2 over-fetching across high concurrent row counts.
 template <int WPB>
 __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
+#ifdef USE_MACA
+    return __ldg(static_cast<const uint32_t*>(p));
+#else
     if constexpr (WPB >= 16) {
         uint32_t v;
         asm volatile("ld.global.nc.L2::256B.b32 %0, [%1];\n" : "=r"(v) : "l"(p));
@@ -91,6 +98,7 @@ __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
     } else {
         return __ldg(reinterpret_cast<const uint32_t*>(p));
     }
+#endif
 }
 #endif
 

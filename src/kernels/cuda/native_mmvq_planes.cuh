@@ -272,8 +272,14 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
 // The segments' (up to 3) rows for ncols columns, in the order above
 // up to 3 columns: a warp a row (4 a block), lane group i (4 lanes, 8 bytes of a block each) the block kb0 + i of each
 // 8, so groups i and i + 4 hold chain i % 4's two blocks of the step, added in order by group i
+#ifdef USE_MACA
+template<int NC>
+__global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8PlanesSegs matrices, SegArgs a, int n_in, float softcap) {
+    const Q8Planes w = seg_planes(matrices, a, int(blockIdx.x));
+#else
 template<int NC>
 __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, SegArgs a, int n_in, float softcap) {
+#endif
     const SegPick p = seg_pick(a, int(blockIdx.x));
     const int lane = threadIdx.x & 31, gi = lane >> 2, q = lane & 3;
     const int row = p.bx * 4 + int(threadIdx.x >> 5);
@@ -695,10 +701,12 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
     for (int c0 = 0; c0 < ncols; c0 += step) {
         const int cnt = std::min(step, ncols - c0);
         SegArgs sa{};
+        Q8PlanesSegs matrices{};
         int send = 0;
         for (int i = 0; i < 3; ++i) {
             const int k = i < n_seg ? i : n_seg - 1;
             if (i < n_seg) send += (n_out[k] + rows - 1) / rows;
+            matrices.w[i] = w[k];
             sa.end[i] = send;
             sa.row0[i] = row0[k];
             sa.n_out[i] = n_out[k];
@@ -707,14 +715,14 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
             if (((uintptr_t) sa.x[i] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
         }
         switch (cnt) {
-        case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
-        case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
-        case 3: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
-        case 4: launch_pdl(native_q8p_chain_gemv_kernel<4>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
-        case 5: launch_pdl(native_q8p_chain_gemv_kernel<5>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
-        case 6: launch_pdl(native_q8p_chain_gemv_kernel<6>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
-        case 7: launch_pdl(native_q8p_chain_gemv_kernel<7>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
-        default: launch_pdl(native_q8p_chain_gemv_kernel<8>, dim3(unsigned(send)), dim3(128), 0, s, w, sa, n_in, softcap); break;
+        case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(send)), dim3(128), 0, s, matrices, sa, n_in, softcap); break;
+        case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(send)), dim3(128), 0, s, matrices, sa, n_in, softcap); break;
+        case 3: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(send)), dim3(128), 0, s, matrices, sa, n_in, softcap); break;
+        case 4: launch_pdl(native_q8p_chain_gemv_kernel<4>, dim3(unsigned(send)), dim3(128), 0, s, matrices, sa, n_in, softcap); break;
+        case 5: launch_pdl(native_q8p_chain_gemv_kernel<5>, dim3(unsigned(send)), dim3(128), 0, s, matrices, sa, n_in, softcap); break;
+        case 6: launch_pdl(native_q8p_chain_gemv_kernel<6>, dim3(unsigned(send)), dim3(128), 0, s, matrices, sa, n_in, softcap); break;
+        case 7: launch_pdl(native_q8p_chain_gemv_kernel<7>, dim3(unsigned(send)), dim3(128), 0, s, matrices, sa, n_in, softcap); break;
+        default: launch_pdl(native_q8p_chain_gemv_kernel<8>, dim3(unsigned(send)), dim3(128), 0, s, matrices, sa, n_in, softcap); break;
         }
     }
     return;

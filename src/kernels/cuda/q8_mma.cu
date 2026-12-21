@@ -440,7 +440,11 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
             stage_codes(slot ^ 1, group_k0 + kGroupK);
             stage_x(slot ^ 1, group_k0 + kGroupK);
             cp_commit();
+#ifdef USE_MACA
+            cp_wait_all();
+#else
             asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
         } else {
             cp_wait_all();
         }

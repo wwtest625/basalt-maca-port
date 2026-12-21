@@ -207,10 +207,12 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
                 const int chunk = item - local_row * (kBlockK / 16);
                 const int row = max(head_row(row_ids, min(row_begin + local_row, valid_rows - 1)), 0);
                 int offset = k_begin + chunk * 16;
+#ifndef USE_MACA
                 if constexpr (kBlockK == 64) {
                     const int tile = k_begin & ~127, half = (k_begin >> 6) & 1;
                     offset = tile + (chunk < 2 ? 32 * half + 16 * chunk : chunk == 2 ? 64 + 16 * half : 96 + 16 * half);
                 }
+#endif
                 cp_async_cg(&mainloop.codes[local_row][chunk * 16], weight_codes + (int64_t) row * kHidden + offset);
             }
         };
@@ -222,6 +224,9 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
                 const int col = chunk * 8;
                 // values col..col+7: quarter p of block j of the staged span (nibbles, then bits 6..7 and 0..1 a quarter
                 // and three quarters in)
+#ifdef USE_MACA
+                const uint2 packed = *reinterpret_cast<const uint2*>(&mainloop.codes[row][col]);
+#else
                 const int j = col >> 5, p = (col >> 3) & 3;
                 const uint32_t nib = *reinterpret_cast<const uint32_t*>(&mainloop.codes[row][16 * j + 4 * p]);
                 const uint32_t top = *reinterpret_cast<const uint32_t*>(&mainloop.codes[row][kBlockK / 2 + 8 * j + 4 * (p >> 1)]);
@@ -229,6 +234,7 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
                 int v0, v1;
                 q80p::codes(nib, top, low, p, v0, v1);
                 const uint2 packed = make_uint2((uint32_t) v0, (uint32_t) v1);
+#endif
                 uint4 decoded;
                 decoded.x = i8x2_to_bf16x2(packed.x & 0xffffu);
                 decoded.y = i8x2_to_bf16x2(packed.x >> 16);
@@ -455,6 +461,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
         // the staged group's planes (i8p.cuh: a 128-value tile keeps its 128 bytes) decoded in place into int8 codes: a
         // thread a 32-value block, the 16 threads of a row in one warp, a row's reads before its writes
         const auto decode_codes = [&]() {
+#ifndef USE_MACA
             static_assert(kRows * (kBlockK / 32) % (kWarps * 32) == 0, "blocks a thread");
 #pragma unroll
             for (int item = tid; item < kRows * (kBlockK / 32); item += kWarps * 32) {
@@ -472,6 +479,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
             *reinterpret_cast<uint4*>(at(32 * b)) = make_uint4(q[0], q[1], q[2], q[3]);
             *reinterpret_cast<uint4*>(at(32 * b + 16)) = make_uint4(q[4], q[5], q[6], q[7]);
             }
+#endif
         };
         float accumulators[kM][kTokenMmas][4] = {};
         if (row_tile > 0) stage_codes(row_begin, 0);

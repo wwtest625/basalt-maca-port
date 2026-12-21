@@ -111,12 +111,17 @@ uint64_t host_granularity() {
 }
 
 bool host_mappable(int dev) {
+#ifdef USE_MACA
+    (void) dev;
+    return false;  // cu-bridge has no host NUMA VMM attribute.
+#else
     const Fns& v = fns();
     CUdevice cu = 0;
     int can = 0;
     return v.ok && v.device_get(&cu, dev) == CUDA_SUCCESS &&
            v.attribute(&can, CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) == CUDA_SUCCESS &&
            can != 0;
+#endif
 }
 
 namespace {

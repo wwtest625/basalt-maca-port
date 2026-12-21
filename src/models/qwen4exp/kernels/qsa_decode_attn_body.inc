@@ -112,12 +112,13 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
 }
 
 #ifdef USE_MACA
-template <int KV_MODE, int Split>
+template <int KV_MODE, int Split, bool SEG = false>
 __device__ __forceinline__ void maca_attn_chunk(const float* __restrict__ q, QsaAttnPools p,
                                                  const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
                                                  int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
                                                  float* __restrict__ part_m, float* __restrict__ part_l,
-                                                 int n_chunks, int cap, long long scratch_stride) {
+                                                 int n_chunks, int cap, long long scratch_stride, QsaSegTable tab = {}) {
+    static_assert(!SEG || Split == 1);
     constexpr int G = Q4_SHAPE.heads / 2 / Split;
     const int group = blockIdx.x % Split;
     const int chunk = blockIdx.x / Split, kvh = blockIdx.y;
@@ -293,7 +294,6 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* q, Qsa
                                                              float scale, float* part_acc, float* part_m, float* part_l,
                                                              int n_chunks, int cap = 0, long long scratch_stride = 0,
                                                              QsaSegTable tab = {}) {
-    if constexpr (SEG) p = tab.slots[tab.rows[blockIdx.z].slot].pools();
     if constexpr (KV_MODE == 0 && G == 8 && !SEG) {
         if (cap > 0 && gridDim.z <= 3 && gridDim.x >= n_chunks * 4) {
             // Split the independent query heads over blocks while preserving each head's arithmetic order.
@@ -310,8 +310,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* q, Qsa
             if (blockIdx.x >= live) return;
         }
     }
-    maca_attn_chunk<KV_MODE, 1>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
-                                n_chunks, cap, scratch_stride);
+    maca_attn_chunk<KV_MODE, 1, SEG>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                                     n_chunks, cap, scratch_stride, tab);
 }
 #endif
 

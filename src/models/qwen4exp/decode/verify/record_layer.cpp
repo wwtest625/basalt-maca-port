@@ -218,7 +218,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
             if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kVerifySegMaxT) {
                 const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) l]];
-                h.next_early = st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4 &&
+                h.next_early = ((st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4) ||
+                                (st0.kv_q4 && st0.kv_rot)) &&
                                qsa_dec_fused_supported(s) &&
                                v_.qs_[0] != nullptr;
             }
@@ -241,8 +242,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // trained on
     for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
         if (v_.df_layers_[k] + 1 == l)
-            cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
-                              (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
+            copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.mixed_, N, n, cs);
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;
@@ -305,7 +305,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     glue_on = false;
     if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_hc && hc_fused_q8_rows_ok() && n <= kVerifySegMaxT) {   // (the read's published counts are one tile's)
         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
-        glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
+        glue_on = v_.dm_->vram < 0 && v_.tile_type(l) == 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
         if (!glue_on && f.gu_act != basalt::kernels::cpu::kNativeActF32)   // float-row layers have no glue by design
             note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
     }
@@ -409,6 +409,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
 #endif
                 pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
+                pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
 #ifdef USE_MACA
                 if (fused_rp_gu)
                     maca_router_plan_sh_gu(n, v_.logits_, v_.ids_, v_.w_, pa, w_sg->native_data, v_.sh_gate_,
@@ -451,6 +452,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         const int64_t r = l - v_.lb_;
         ra.ring_m = v_.dm_->m_ring + r; ra.x_m = v_.dm_->m_x + (size_t) r * v_.dm_->x_stride;
         ra.xq_m = v_.dm_->m_xq + (size_t) r * v_.dm_->xq_stride;
+        ra.xh = v_.dm_->ptile;
+        if (ra.xh) ra.xh_m = v_.dm_->m_xh + (size_t) r * v_.dm_->xh_stride;
         ra.host_seq_m = v_.m_seq_; ra.peer_seq_m = v_.dm_->m_w;
         ra.n_x = (int) v_.dm_->xp.size();
         for (int q = 0; q < ra.n_x; ++q) {
@@ -480,6 +483,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             }
             cudaEventRecord(v_.ev_ring_join_, v_.ring_hi_);
             ra.mode = 1;
+            if (v_.tile_type(l) != 0) ra.xq = nullptr;   // tile layers read mixed_ directly; skip unused q8_1 rows
         }
         if (!glue_on) dec_moe_route(ra, cs);
     } else if (route_planned) {
@@ -492,7 +496,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                       v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,
 #endif
                       v_.plan_, (long long) v_.max_t_ * K, nullptr, 0, cs,
-                      v_.m_plan_err_);
+                      v_.m_plan_err_, v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr);
     } else {
         if (v_.device_plan_)   // every routed expert resident: this group's plan without the host
             resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -545,7 +549,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (paired_q8) {}   // the shared expert's last launch also wrote nat_xq_
     else
 #endif
-    if (dm || v_.tile_layer(l)) {}
+    if (dm || v_.tile_type(l) != 0) {}
     else if (basalt::kernels::cpu::expert_layout().native)
         native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
     else

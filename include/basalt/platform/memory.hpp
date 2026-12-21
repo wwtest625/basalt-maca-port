@@ -5,6 +5,7 @@
 // minimum plus VirtualLock on Windows.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -232,7 +233,7 @@ inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
 
 /// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
-/// _exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
+/// hard_exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
 void start_memory_watchdog(uint64_t floor_bytes);
 /// Tells the watchdog the load builds a resident RAM copy of the experts (`resident`) and how big it is so far, so
 /// its error names the copy's cap instead of the resident mode.
@@ -316,6 +317,21 @@ struct BelowFloorClock {
     }
 };
 
+/// A polling sample belongs to the running period in which it was started. Pause transitions are serialized by the
+/// judgement lock; polling takes an epoch without holding that lock during OS reads or view reclamation.
+class RamGuardEpoch {
+    std::atomic<uint64_t> epoch_{0};
+
+public:
+    uint64_t sample() const { return epoch_.load(); }
+    static bool paused(uint64_t epoch) { return (epoch & 1) != 0; }
+    bool accepts(uint64_t epoch) const { return !paused(epoch) && sample() == epoch; }
+    void set_paused(bool pause) {
+        const uint64_t epoch = sample();
+        if (pause != paused(epoch)) epoch_.store(epoch + 1);
+    }
+};
+
 /// The guard's level for an available-RAM reading `avail` (0 = unknown) against `floor`, the hard floor `hard` and
 /// the stall reading. Without a stall reading, below the floor is critical once the reading has stayed there for
 /// `below_ms` >= kRamSustainedMs; a shorter dip is low. Under the hard floor it is critical at once.
@@ -342,7 +358,8 @@ std::string ram_stop_message(uint64_t avail, uint64_t floor, uint64_t hard, cons
 /// While serving: polls available_memory() against `floor_bytes` (and, below it, memory_stalls()) and keeps the
 /// level for ram_guard_level. Nothing is shrunk or exited here; the serve loop acts on the level.
 void start_ram_guard(uint64_t floor_bytes);
-/// The level of the guard's last reading; `avail`, `floor` and `stalls` get the reading it was judged on.
+/// The level of the guard's last reading. Requesting `avail` or `stalls` returns fields from that sample.
+/// A floor-only read returns the configured floor.
 RamLevel ram_guard_level(uint64_t* avail = nullptr, uint64_t* floor = nullptr, MemoryStalls* stalls = nullptr);
 /// How many times the reading has gone below the floor since the guard started: the serve loop sheds once per drop.
 uint64_t ram_guard_drops();

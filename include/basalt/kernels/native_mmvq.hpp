@@ -187,6 +187,10 @@ void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, c
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
 bool native_mmvq_supported(int ggml_type) noexcept;
+#ifdef USE_MACA
+// Explicit opt-in for aligned dense Q4_K tables. Columns are contiguous Q8_1 rows.
+void maca_q4_k_wave(const void* weights, const void* x, float* y, int in, int out, int cols, void* stream);
+#endif
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);

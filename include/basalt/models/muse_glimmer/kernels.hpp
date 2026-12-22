@@ -6,6 +6,7 @@ namespace basalt::models::muse_glimmer {
 
 inline constexpr int D = 6656, F = 19968, V = 202048, L = 52, H = 128, Q = 4096, K = 256;
 inline constexpr int Window = 2048, Context = 1048576;
+inline constexpr int Batch = 64, Ring = Window + Batch - 1;
 inline constexpr bool sliding(int layer) { return layer % 4 != 3; }
 
 struct Layer {
@@ -27,12 +28,21 @@ struct Features {
 };
 
 struct Scratch {
-    float x[D], norm[D], projected[D], q[Q], k[K], v[K], gate[Q], attn[Q], ff_gate[F], up[F];
-    alignas(16) uint8_t quant[F / 32 * 36];
+#ifdef USE_MACA
+    // A bounded strip of split scores. Longer prefixes carry the online state to the next strip.
+    static constexpr int Strip = 2048;
+    float scores[Batch * (Q / H) * Strip];
+    float state[Batch * (Q / H) * 2];
+#endif
+    float x[Batch * D], norm[Batch * D], projected[Batch * D];
+    float q[Batch * Q], k[Batch * K], v[Batch * K], gate[Batch * Q], attn[Batch * Q];
+    float ff_gate[Batch * F], up[Batch * F];
+    alignas(16) uint8_t quant[Batch * F / 32 * 36];
+    int32_t ids[Batch];
     float logits[V];
 };
 
-void forward(const Weights& w, Scratch* buf, uint16_t* cache, int capacity, int pos, int token,
+void forward(const Weights& w, Scratch* buf, uint16_t* cache, int capacity, int pos, const int32_t* tokens, int rows,
              bool head, void* stream, const Features* features = nullptr);
 
 } // namespace basalt::models::muse_glimmer

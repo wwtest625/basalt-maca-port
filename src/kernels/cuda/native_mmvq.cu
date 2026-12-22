@@ -58,6 +58,9 @@
 #include "native_mmvq_staged.cuh"
 #include "native_mmvq_iq4xs_mma.cuh"
 #include "native_mmvq_q80_mma.cuh"
+#ifdef USE_MACA
+#include "native_mmvq_wave_q4.cuh"
+#endif
 
 namespace basalt::kernels {
 

@@ -45,6 +45,7 @@ class Session final : public model::ModelSession {
     core::HeadRows rows_;
     kernels::SamplerParams params_;
     std::vector<int32_t> tokens_;
+    int oldest_ = 0;
 
     void* take(size_t n) {
         bool ok = true;
@@ -58,8 +59,10 @@ class Session final : public model::ModelSession {
             if (ids[i] < 0 || ids[i] >= V) return error("invalid token id");
         if (cudaSetDevice(device_) != cudaSuccess) return error("cannot select device");
         // Overwritten SWA cells cannot be restored by moving the cursor alone.
-        if (tokens_.size() > Window && pos + 1 < int64_t(tokens_.size())) {
-            for (int i = 0; i < pos; ++i) forward(weights_, b_, kv_, cap_, i, tokens_[i], false, stream_);
+        if (pos < int64_t(tokens_.size()) && oldest_ > std::max(0, int(pos) + 1 - Window)) {
+            for (int i = 0; i < pos; i += Batch)
+                forward(weights_, b_, kv_, cap_, i, tokens_.data() + i, std::min(Batch, int(pos) - i), false, stream_);
+            oldest_ = std::max(0, int(pos) - Ring);
         }
         tokens_.resize(size_t(pos));
         return {};
@@ -76,7 +79,7 @@ public:
     bool init() {
         if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) return false;
         b_ = static_cast<Scratch*>(take(sizeof(Scratch)));
-        kv_ = static_cast<uint16_t*>(take((39ull * Window + 13ull * cap_) * 2 * K * sizeof(uint16_t)));
+        kv_ = static_cast<uint16_t*>(take((39ull * Ring + 13ull * cap_) * 2 * K * sizeof(uint16_t)));
         pick_ = static_cast<int32_t*>(take(sizeof(int32_t)));
         history_ = static_cast<int32_t*>(take(size_t(cap_) * sizeof(int32_t)));
         scratch_ = static_cast<float*>(take(kernels::row_logprobs_scratch_floats(1, V) * sizeof(float)));
@@ -88,12 +91,15 @@ public:
     Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.n_images) return error("text only");
         if (auto v = start(r.pos, r.tokens, r.n_tokens); !v.ok()) return v;
-        for (int i = 0; i < r.n_tokens; ++i) {
+        for (int i = 0; i < r.n_tokens;) {
             if (r.stop && r.stop()) break;
-            forward(weights_, b_, kv_, cap_, int(r.pos) + i, r.tokens[i], false, stream_);
+            const int n = std::min(Batch, r.n_tokens - i);
+            forward(weights_, b_, kv_, cap_, int(r.pos) + i, r.tokens + i, n, false, stream_);
             if (cudaStreamSynchronize(stream_) != cudaSuccess) return error("prompt forward failed");
-            tokens_.push_back(r.tokens[i]);
-            if (r.progress) r.progress(i + 1);
+            tokens_.insert(tokens_.end(), r.tokens + i, r.tokens + i + n);
+            oldest_ = std::max(oldest_, int(tokens_.size()) - Ring);
+            i += n;
+            if (r.progress) r.progress(i);
         }
         return {};
     }
@@ -103,7 +109,7 @@ public:
             return error("expected one token and a valid penalty history");
         if (auto v = start(r.pos, r.tokens, 1); !v.ok()) return v;
         const int32_t input = r.tokens[0];
-        forward(weights_, b_, kv_, cap_, int(r.pos), input, true, stream_);
+        forward(weights_, b_, kv_, cap_, int(r.pos), &input, 1, true, stream_);
         if (r.logits && cudaMemcpyAsync(r.logits, b_->logits, V * sizeof(float), cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
             return error("logits copy failed");
         if (r.history_len && cudaMemcpyAsync(history_, r.history, size_t(r.history_len) * sizeof(int32_t),
@@ -118,6 +124,7 @@ public:
             if (r.row_tokens) *r.row_tokens = token;
         } else if (cudaStreamSynchronize(stream_) != cudaSuccess) return error("decode failed");
         tokens_.push_back(input);
+        oldest_ = std::max(oldest_, int(tokens_.size()) - Ring);
         return {};
     }
 

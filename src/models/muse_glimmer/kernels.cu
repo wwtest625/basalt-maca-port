@@ -119,10 +119,16 @@ void forward(const Weights& w, Scratch* b, uint16_t* cache, int capacity, int po
              bool head, void* stream, const Features* features) {
     auto s = static_cast<cudaStream_t>(stream);
     if (rows < 1 || rows > Batch || (rows != 1 && (head || features))) throw std::invalid_argument("invalid forward rows");
-    auto quant = [&](const float* x, int n) { kernels::native_quantize_q8_1(x, b->quant, n, rows, s); };
-    auto project = [&](const void* mat, float* y, int in, int out) {
+    auto quant = [&](const float* x, int n) {
+        kernels::native_quantize_q8_1(x, b->quant, n, rows, s);
 #ifdef USE_MACA
-        kernels::maca_q4_k_wave(mat, b->quant, y, in, out, rows, s);
+        kernels::maca_q4_pack_input(b->quant, b->packed, n, rows, s);
+#endif
+    };
+    auto project = [&](const Matrix& mat, float* y, int in, int out) {
+#ifdef USE_MACA
+        if (mat.meta) kernels::maca_q4_k_wave(mat.codes, mat.meta, b->packed, y, in, out, rows, s);
+        else kernels::native_mmvq(12, mat.codes, b->quant, y, in, out, rows, s);
 #else
         kernels::native_mmvq(12, mat, b->quant, y, in, out, rows, s);
 #endif
@@ -166,6 +172,9 @@ void forward(const Weights& w, Scratch* b, uint16_t* cache, int capacity, int po
         project(a.ff_gate, b->ff_gate, D, F);
         project(a.up, b->up, D, F);
         kernels::native_swiglu_quantize_q8_1(b->ff_gate, b->up, b->quant, F, rows, s);
+#ifdef USE_MACA
+        kernels::maca_q4_pack_input(b->quant, b->packed, F, rows, s);
+#endif
         project(a.down, b->projected, F, D);
         rms<<<rows, 256, 0, s>>>(b->projected, a.post_ff, b->x, true);
         if (features && l % 12 == 0) capture(features->residuals[l / 12]);

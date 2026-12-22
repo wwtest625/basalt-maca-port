@@ -9,14 +9,25 @@ inline constexpr int Window = 2048, Context = 1048576;
 inline constexpr int Batch = 64, Ring = Window + Batch - 1;
 inline constexpr bool sliding(int layer) { return layer % 4 != 3; }
 
+#ifdef USE_MACA
+struct Matrix {
+    void* codes = nullptr;
+    const void* meta = nullptr;
+    Matrix() = default;
+    Matrix(void* ptr) : codes(ptr) {}
+};
+#else
+using Matrix = const void*;
+#endif
+
 struct Layer {
-    const void *q, *k, *v, *gate, *o, *ff_gate, *up, *down;
+    Matrix q, k, v, gate, o, ff_gate, up, down;
     const float *pre_attn, *post_attn, *pre_ff, *post_ff, *qn, *kn;
 };
 
 struct Weights {
     const uint8_t* embedding;
-    const void* head;
+    Matrix head;
     const float* norm;
     Layer layers[L];
 };
@@ -33,6 +44,7 @@ struct Scratch {
     static constexpr int Strip = 2048;
     float scores[Batch * (Q / H) * Strip];
     float state[Batch * (Q / H) * 2];
+    alignas(16) uint8_t packed[Batch * F / 16 * 32];
 #endif
     float x[Batch * D], norm[Batch * D], projected[Batch * D];
     float q[Batch * Q], k[Batch * K], v[Batch * K], gate[Batch * Q], attn[Batch * Q];

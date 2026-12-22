@@ -4,105 +4,148 @@
 namespace basalt::kernels {
 namespace {
 
-// Read the aligned header in one vector. Each group of four lanes handles two 32-value subblocks.
-__device__ __forceinline__ Q4KTraits::W wave_weight(const Q4KBlock* w, int lane) {
-    const uint4 header = *reinterpret_cast<const uint4*>(w);
-    const int group = lane >> 2;
-    const int shift = (group & 1) * 16;
-    const unsigned scale = header.y >> shift, minimum = header.z >> shift, high = header.w >> shift;
-    Q4KTraits::W r;
-    r.dm = *reinterpret_cast<const half2*>(&header.x);
-    r.aux[0] = group < 2 ? scale & 0x3f3f : (high & 0x0f0f) | ((scale & 0xc0c0) >> 2);
-    r.aux[1] = group < 2 ? minimum & 0x3f3f : ((high >> 4) & 0x0f0f) | ((minimum & 0xc0c0) >> 2);
-    r.bq8_offset = group * 2;
-    const int* codes = reinterpret_cast<const int*>(w->qs) + group * 8 + (lane & 3);
-    r.v[0] = codes[0];
-    r.v[1] = codes[4];
-    return r;
+struct alignas(16) WaveInput {
+    int4 codes;
+    float2 scale;
+    int2 sums;
+};
+static_assert(sizeof(WaveInput) == 32);
+
+__global__ void pack_q4_weights(const Q4KBlock* src, int2* codes, uint2* meta, int blocks) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i / 16 >= blocks) return;
+    const auto r = Q4KTraits::load(src + i / 16, (i % 16) * 2);
+    codes[i] = make_int2(r.v[0], r.v[1]);
+    if (i % 4 == 0) {
+        const unsigned dm = __half_as_ushort(__low2half(r.dm)) | (unsigned(__half_as_ushort(__high2half(r.dm))) << 16);
+        meta[i / 4] = make_uint2(dm, pack_scale_min(r.aux));
+    }
 }
 
-// Each half-wave owns two of the four original warp accumulators. Do not combine them in pairs:
-// the single-column reference adds warp 1, then 2, then 3 before the 32-lane butterfly.
-template<int Cols, int Rows>
-__device__ __forceinline__ void wave_q4(const Q4KBlock* w, const Q81Block* x, float* y,
-                                       int blocks, int out, int row, int lane) {
-    if (row >= out) return;
-    float acc[Rows][Cols][2] = {};
-    const int sub = lane & 15;
-    for (int k = lane / 16; k < blocks; k += 8) {
+__global__ void pack_q4_input(const Q81Block* x, WaveInput* dst, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const auto* pair = x + (i / 4) * 2;
+    const auto* a = reinterpret_cast<const int*>(pair[0].qs) + i % 4;
+    const auto* b = reinterpret_cast<const int*>(pair[1].qs) + i % 4;
+    constexpr int ones = 0x01010101;
+    dst[i] = {make_int4(a[0], a[4], b[0], b[4]), make_float2(__low2float(pair[0].ds), __low2float(pair[1].ds)),
+              make_int2(DP4A(ones, a[4], DP4A(ones, a[0], 0)), DP4A(ones, b[4], DP4A(ones, b[0], 0)))};
+}
+
+__device__ __forceinline__ float wave_dot(int2 v, uint2 m, const WaveInput& x) {
+    constexpr int mask = 0x0f0f0f0f;
+    const int a = DP4A(v.y & mask, x.codes.y, DP4A(v.x & mask, x.codes.x, 0));
+    const int b = DP4A((v.y >> 4) & mask, x.codes.w, DP4A((v.x >> 4) & mask, x.codes.z, 0));
+    // Match q4_q8_dot_impl's two successive updates, including the first product's rounding.
+    float d = 0.f, t = 0.f;
+    d += x.scale.x * (a * int(packed_byte(m.y, 0)));
+    t += x.scale.x * (x.sums.x * int(packed_byte(m.y, 2)));
+    d += x.scale.y * (b * int(packed_byte(m.y, 1)));
+    t += x.scale.y * (x.sums.y * int(packed_byte(m.y, 3)));
+    return __half2float(__ushort_as_half(m.x & 0xffff)) * d - __half2float(__ushort_as_half(m.x >> 16)) * t;
+}
+
+template<int Blocks, int Cols>
+__global__ void wave_q4_kernel(const int2* __restrict__ codes, const uint2* __restrict__ meta,
+                               const WaveInput* __restrict__ input, float* y, int out) {
+    constexpr int rows = 4, stride = Blocks * 16;
+    const int lane = threadIdx.x, first = (blockIdx.x * blockDim.y + threadIdx.y) * rows;
+    const int col = blockIdx.y * Cols;
+    if (first >= out) return;
+    float acc[rows][Cols][2] = {};
+#pragma unroll 2
+    for (int i = 0; i < Blocks; i += 4) {
+        const int k = i * 16 + lane;
+        if (k >= stride) continue;
+        int2 v[rows];
+        uint2 m[rows];
 #pragma unroll
-        for (int part = 0; part < 2; ++part) {
-            const int b = k + 4 * part;
-            if (b >= blocks) continue;
-            Q4KTraits::W r[Rows];
-#pragma unroll
-            for (int j = 0; j < Rows; ++j)
-                r[j] = wave_weight(w + size_t(row + j) * blocks + b, sub);
-#pragma unroll
-            for (int c = 0; c < Cols; ++c) {
-                const Q81Block* a = x + (c * blocks + b) * 8;
-#pragma unroll
-                for (int j = 0; j < Rows; ++j)
-                    acc[j][c][part] += Q4KTraits::apply(r[j], a, sub * 2);
-            }
+        for (int r = 0; r < rows; ++r) {
+            const int index = (first + r) * stride + k;
+            v[r] = codes[index];
+            m[r] = meta[index / 4];
         }
-    }
-#pragma unroll
-    for (int j = 0; j < Rows; ++j) {
 #pragma unroll
         for (int c = 0; c < Cols; ++c) {
-            const float a = acc[j][c][0], b = acc[j][c][1];
+            const auto x = input[(col + c) * stride + k];
+#pragma unroll
+            for (int r = 0; r < rows; ++r) acc[r][c][i / 4 % 2] += wave_dot(v[r], m[r], x);
+        }
+    }
+    // The two half-waves own reference warps 0/1 and 2/3. Add in ascending order.
+#pragma unroll
+    for (int r = 0; r < rows; ++r) {
+#pragma unroll
+        for (int c = 0; c < Cols; ++c) {
+            const float a = acc[r][c][0], b = acc[r][c][1];
             float v = a + basalt_shfl_xor(a, 32, 64);
             v += b;
             v += basalt_shfl_xor(b, 32, 64);
             v = warp_sum(v);
-            if (lane == 0) y[c * out + row + j] = v;
+            if (!lane) y[(col + c) * out + first + r] = v;
         }
     }
 }
 
-template<int Cols, int Rows>
-__global__ void wave_q4_kernel(const Q4KBlock* w, const Q81Block* x, float* y, int blocks, int out) {
-    const int col = blockIdx.y * Cols;
-    const int row = (blockIdx.x * blockDim.y + threadIdx.y) * Rows;
-    wave_q4<Cols, Rows>(w, x + col * blocks * 8, y + col * out, blocks, out, row, threadIdx.x);
+template<int Blocks>
+void wave_tiles(const int2* w, const uint2* m, const WaveInput* x, float* y, int out, int cols, cudaStream_t s) {
+    const int grid = (out + 7) / 8;
+    const dim3 threads(64, 2);
+    if (cols >= 4) {
+        wave_q4_kernel<Blocks, 4><<<dim3(grid, cols / 4), threads, 0, s>>>(w, m, x, y, out);
+        launch_check();
+        const int done = cols / 4 * 4;
+        x += done * Blocks * 16;
+        y += size_t(done) * out;
+    }
+    if (cols % 4) {
+        wave_q4_kernel<Blocks, 1><<<dim3(grid, cols % 4), threads, 0, s>>>(w, m, x, y, out);
+        launch_check();
+    }
 }
-
 } // namespace
 
-void maca_q4_k_wave(const void* weights, const void* activation, float* y, int in, int out, int cols, void* stream) {
+void maca_q4_pack_weights(const void* src, void* codes, void* meta, int blocks, void* stream) {
+    validate_stream(stream);
+    if (!src || !codes || !meta || blocks < 1 || blocks > INT32_MAX / 16 ||
+        (uintptr_t(src) % 4) || (uintptr_t(codes) % 8) || (uintptr_t(meta) % 8))
+        throw std::invalid_argument("invalid Q4_K packing buffers");
+    pack_q4_weights<<<(blocks + 15) / 16, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Q4KBlock*>(src), static_cast<int2*>(codes), static_cast<uint2*>(meta), blocks);
+    launch_check();
+}
+
+void maca_q4_pack_input(const void* q81, void* packed, int in, int cols, void* stream) {
     validate_quant_shape(in, cols, QK);
-    validate_pointer(weights);
-    validate_pointer(activation);
+    validate_pointer(q81);
+    validate_stream(stream);
+    if (!packed || uintptr_t(packed) % 16 || in / 16 > (INT32_MAX - 255) / cols)
+        throw std::invalid_argument("invalid Q4_K input buffer");
+    const int count = in / 16 * cols;
+    pack_q4_input<<<(count + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Q81Block*>(q81), static_cast<WaveInput*>(packed), count);
+    launch_check();
+}
+
+void maca_q4_k_wave(const void* codes, const void* meta, const void* packed, float* y,
+                    int in, int out, int cols, void* stream) {
+    validate_quant_shape(in, cols, QK);
     validate_pointer(y);
     validate_stream(stream);
-    if (out <= 0 || reinterpret_cast<uintptr_t>(weights) % 16) throw std::invalid_argument("invalid wave Q4_K matrix");
-    const auto* w = static_cast<const Q4KBlock*>(weights);
-    const auto* x = static_cast<const Q81Block*>(activation);
+    if (!codes || !meta || !packed || uintptr_t(codes) % 8 || uintptr_t(meta) % 8 || uintptr_t(packed) % 16 ||
+        out <= 0 || out % 4 || out > INT32_MAX / (in / 16) || out > INT32_MAX / cols)
+        throw std::invalid_argument("invalid packed Q4_K matrix");
+    const auto* w = static_cast<const int2*>(codes);
+    const auto* m = static_cast<const uint2*>(meta);
+    const auto* x = static_cast<const WaveInput*>(packed);
     const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(64, 2);
-    const int blocks = in / QK;
-    if (cols >= 8) {
-        const int tiles = cols / 8;
-        wave_q4_kernel<8, 1><<<dim3((out + 1) / 2, tiles), threads, 0, s>>>(w, x, y, blocks, out);
-        launch_check();
-        x += tiles * 8 * blocks * 8;
-        y += size_t(tiles) * 8 * out;
-        cols %= 8;
+    switch (in / QK) {
+        case 16: return wave_tiles<16>(w, m, x, y, out, cols, s);
+        case 26: return wave_tiles<26>(w, m, x, y, out, cols, s);
+        case 78: return wave_tiles<78>(w, m, x, y, out, cols, s);
+        default: throw std::invalid_argument("unsupported packed Q4_K width");
     }
-    if (!cols) return;
-    const int grid = (out + 1) / 2;
-    if (cols == 1 && out % 2 == 0) {
-        wave_q4_kernel<1, 2><<<(out + 3) / 4, threads, 0, s>>>(w, x, y, blocks, out);
-    } else if (cols == 3) {
-        wave_q4_kernel<3, 1><<<grid, threads, 0, s>>>(w, x, y, blocks, out);
-    } else if (cols == 4) {
-        wave_q4_kernel<4, 1><<<grid, threads, 0, s>>>(w, x, y, blocks, out);
-    } else {
-        native_q4_k_mmvq(w, x, y, in, out, cols, stream);
-        return;
-    }
-    launch_check();
 }
 } // namespace basalt::kernels
 #endif

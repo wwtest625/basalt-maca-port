@@ -11,6 +11,13 @@ The converter copies Q4_K blocks and F32 tensors unchanged. The release already 
 and the query multiplier into norm tensors. Projections quantize activations to Q8_1 at inference; unchanged weights
 do not imply identical logits to a different runtime.
 
+On MACA, the loader repacks large projections in device memory without changing the model file.
+The codes remain four-bit. Each 256-weight block uses a separate 32-byte scale/min table entry
+(about 3139 MiB extra across the model). Loading also needs one temporary matrix, at most 722 MiB,
+released before allocating KV. Embeddings and the narrow K/V projections keep their GGUF layout.
+The parity test includes input packing in its timings and reports bandwidth using the original
+144-byte blocks counted once per projection, not measured HBM traffic.
+
 Prefill runs up to 64 rows at a time. FP16 KV is allocated up front: 39 rings of 2111 cells (2048 visible,
 63 to keep a batch's last write from evicting a key its first query needs) and 13 full caches
 of `--max-context` cells, 1024 bytes per cell. The 1,048,576 limit is architectural, not a tested context length.

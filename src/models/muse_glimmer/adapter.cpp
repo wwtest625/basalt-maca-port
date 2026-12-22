@@ -4,6 +4,9 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#ifdef USE_MACA
+#include "basalt/kernels/native_mmvq.hpp"
+#endif
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/muse_glimmer/kernels.hpp"
@@ -150,11 +153,52 @@ class Model final : public model::LoadedModel {
     uint8_t* data_ = nullptr;
     int device_ = 0;
     int capacity_ = 0;
+#ifdef USE_MACA
+    uint8_t* metadata_ = nullptr;
+
+    bool pack_weights() {
+        // A single temporary matrix keeps the source intact until all lanes have read it.
+        constexpr size_t blocks = size_t(D / 256) * (V + L * (3 * Q + 3 * F));
+        cudaStream_t stream = nullptr;
+        void* tmp = nullptr;
+        if (cudaMalloc(reinterpret_cast<void**>(&metadata_), blocks * 32) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) return false;
+        bool ok = cudaMalloc(&tmp, size_t(D / 256) * V * 144) == cudaSuccess;
+        size_t offset = 0;
+        auto pack = [&](Matrix& mat, int width) {
+            const int count = D / 256 * width;
+            if (!ok || offset + count > blocks || cudaMemcpyAsync(tmp, mat.codes, size_t(count) * 144,
+                    cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                ok = false;
+                return;
+            }
+            auto* meta = metadata_ + offset * 32;
+            kernels::maca_q4_pack_weights(tmp, mat.codes, meta, count, stream);
+            mat.meta = meta;
+            offset += count;
+        };
+        try {
+            for (auto& a : w_.layers) {
+                // Narrow K/V projections retain the native row layout for more parallel blocks.
+                for (Matrix* mat : {&a.q, &a.gate, &a.o}) pack(*mat, Q);
+                for (Matrix* mat : {&a.ff_gate, &a.up, &a.down}) pack(*mat, F);
+            }
+            pack(w_.head, V);
+        } catch (const std::exception&) { ok = false; }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) ok = false;
+        cudaStreamDestroy(stream);
+        if (tmp) cudaFree(tmp);
+        return ok && offset == blocks;
+    }
+#endif
 
 public:
     ~Model() override {
         if (data_) {
             cudaSetDevice(device_);
+#ifdef USE_MACA
+            if (metadata_) cudaFree(metadata_);
+#endif
             cudaFree(data_);
         }
     }
@@ -172,6 +216,9 @@ public:
             return error("cannot allocate weights");
         try {
             GgufFile g(pack.path());
+#ifdef USE_MACA
+            std::vector<std::pair<uint64_t, uint64_t>> regions;
+#endif
             auto tensor = [&](const std::string& name, uint64_t in, uint64_t out = 0) {
                 auto t = g.find(name + ".weight");
                 std::vector<uint64_t> shape{in};
@@ -179,6 +226,9 @@ public:
                 if (!t || t->type != (out ? 12u : 0u) || t->shape != shape || t->offset < sec->offset || t->offset % 32 ||
                     t->offset - sec->offset > sec->bytes || tensor_payload_bytes(*t) > sec->bytes - (t->offset - sec->offset))
                     throw std::runtime_error("invalid tensor: " + name);
+#ifdef USE_MACA
+                regions.emplace_back(t->offset, t->offset + tensor_payload_bytes(*t));
+#endif
                 return data_ + (t->offset - sec->offset);
             };
             auto norm = [&](const std::string& name, int width = D) { return reinterpret_cast<const float*>(tensor(name, width)); };
@@ -193,6 +243,11 @@ public:
                                 norm(p + "post_attention_norm"), norm(p + "ffn_norm"), norm(p + "post_ffw_norm"),
                                 norm(p + "attn_q_norm", H), norm(p + "attn_k_norm", H)};
             }
+#ifdef USE_MACA
+            std::sort(regions.begin(), regions.end());
+            for (size_t i = 1; i < regions.size(); ++i)
+                if (regions[i].first < regions[i - 1].second) return error("overlapping tensor storage");
+#endif
         } catch (const std::exception& e) { return error(e.what()); }
         core::LoadItem item;
         item.file = reads.file(sec->path);
@@ -204,6 +259,9 @@ public:
         return {};
     }
     Result attach(const model::LoadRequest&, Sessions& sessions) override {
+#ifdef USE_MACA
+        if (cudaSetDevice(device_) != cudaSuccess || !pack_weights()) return error("cannot pack projection weights");
+#endif
         auto s = std::make_unique<Session>(w_, capacity_, device_);
         if (!s->init()) return error("cannot allocate session");
         sessions.push_back(std::move(s));

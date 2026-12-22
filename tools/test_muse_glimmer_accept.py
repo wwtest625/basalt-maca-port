@@ -21,6 +21,9 @@ def test_process_table(monkeypatch):
     for raw in ('', listing(''), listing('| 15 ??? |'), listing('| 15 1 x 2 |')[:-5]):
         with pytest.raises(RuntimeError):
             suite.processes(raw)
+    for broken in ('15 456 busy 999 |', '| 15 456 busy 999', '15 456 busy 999'):
+        with pytest.raises(RuntimeError):
+            suite.processes(listing('| 0 123 busy 999 |\n' + broken))
     raw = listing('| 15 123 basalt 15114 |\n| 15 124 basalt 100 |')
     monkeypatch.setattr(suite.sp, 'check_output', lambda *a, **kw: raw)
     for owner in (None, 123, 124):

@@ -63,7 +63,8 @@ __device__ __forceinline__ void merge_values(const half* kv, const float* scores
         float total = a + b;
 #pragma unroll
         for (int s = 32; s; s /= 2) total += basalt_shfl_xor(total, s, 64);
-        denom = denom * scale + total;
+        // The reference rounds the rescaled denominator before adding the next tile.
+        denom = __fmul_rn(denom, scale) + total;
         __syncthreads();
         tile[lane] = a;
         tile[lane + 64] = b;

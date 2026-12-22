@@ -19,8 +19,10 @@ Start with a short context. Vision, tools, speculative decoding and persisted KV
 `--diag-serial-prompt --diag-logits FILE` records the single-row reference. The isolated lab harness
 `tools/muse_glimmer_accept.py` expects the saved P2.2 binary and token fixtures, the single-model build with
 `BUILD_TESTING=ON`, and the separate Q4 parity target. Without `--run` it checks fixture hashes only.
-The live suite compares all serial rows and the batched prefixes ending at positions 2047, 2048 and 2049,
-then times ordinary generation without logit dumps. It retains logs and raw logits under the run directory.
+The live suite compares all serial logits (including the second softmax tile at position 128) and the
+generated rows after batched prefill against P2.2. It checks prefixes ending at positions 2047, 2048
+and 2049 for the logical window and 2111, 2112 and 2176 for the physical ring wrap. Timing runs omit
+logit dumps. The suite retains logs and raw logits under the run directory.
 
 ## Assistant integration notes
 

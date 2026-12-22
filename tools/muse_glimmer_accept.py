@@ -34,10 +34,13 @@ def processes(text):
             re.search(r'Attached GPUs\s*:\s*16\b', text), 'invalid process listing')
     rows = {}
     parsed = False
-    for line in text.splitlines():
+    table = text.split('Process Name', 1)[1].split('End of Log', 1)[0]
+    require('\n' in table, 'missing process table')
+    for line in table.splitlines()[1:]:
         line = line.strip()
-        if not line.startswith('|'):
+        if not line or re.fullmatch(r'\+-+\+', line):
             continue
+        require(line.startswith('|') and line.endswith('|'), line)
         fields = line.strip('| ').split()
         if not fields or fields[0] in ('Process:', 'GPU', 'Usage(MiB)') or set(fields[0]) == {'='}:
             continue
@@ -197,6 +200,14 @@ def suite(folder, prompts):
             if key in ('en', 'long'):
                 speed, _ = generate(key + '-speed', ids, dump=False)
                 require(speed == ref, key + ' benchmark output mismatch')
+            if key == 'long':
+                # The CLI reserves the last token for decode. Fill 34 complete prefill batches,
+                # including a full batch beyond the first physical wrap at position 2111.
+                extended = ids + ids[-75:]
+                _, oracle = generate('wrap-ref', extended, ref=True, serial=True, limit=1)
+                for pos in (2111, 2112, 2176):
+                    _, got = generate(f'wrap-{pos}', extended[:pos+1], limit=1)
+                    compare(f'wrap position {pos}', oracle[pos:pos+1], got)
     finally:
         sp.run(['docker', 'exec', GPU, 'rm', '-rf', '--', remote], check=True)
     guard()

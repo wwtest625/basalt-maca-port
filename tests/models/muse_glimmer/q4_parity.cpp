@@ -83,7 +83,7 @@ void test(int in, int out, cudaStream_t stream, int rows = 64) {
     check(cudaMemcpyAsync(dw, w.data(), bytes, cudaMemcpyHostToDevice, stream));
     check(cudaMemcpyAsync(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
     native_quantize_q8_1(dx, q, in, rows, stream);
-    maca_q4_pack_weights(dw, codes, meta, blocks, stream);
+    maca_q4_pack_weights(dw, codes, meta, in, out, stream);
     auto project = [&](int n) {
         maca_q4_pack_input(q, packed, in, n, stream);
         maca_q4_k_wave(codes, meta, packed, y, in, out, n, stream);
@@ -96,7 +96,7 @@ void test(int in, int out, cudaStream_t stream, int rows = 64) {
     std::vector<signed char> qhost(in / 32 * 36);
     check(cudaMemcpy(qhost.data(), q, qhost.size(), cudaMemcpyDeviceToHost));
     check_cpu(w.data(), qhost.data(), ref.data(), in, out);
-    for (int n : {1, 2, 3, 4, 7, 8, 9, 11, 12, 33, 53, 64}) {
+    for (int n : {1, 2, 3, 4, 7, 8, 9, 11, 12, 15, 16, 17, 31, 32, 33, 53, 63, 64}) {
         if (n > rows) break;
         check(cudaMemsetAsync(y, 0xff, got.size() * sizeof(float), stream));
         project(n);
@@ -118,7 +118,7 @@ void test(int in, int out, cudaStream_t stream, int rows = 64) {
     cudaEvent_t begin, end;
     check(cudaEventCreate(&begin));
     check(cudaEventCreate(&end));
-    for (int n : {1, 3, 4, 8, 64}) {
+    for (int n : {1, 3, 4, 8, 16, 64}) {
         if (n > rows) break;
         for (bool candidate : {false, true}) {
             constexpr int reps = 30;

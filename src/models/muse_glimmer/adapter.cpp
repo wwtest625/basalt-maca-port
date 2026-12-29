@@ -165,25 +165,29 @@ class Model final : public model::LoadedModel {
             cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) return false;
         bool ok = cudaMalloc(&tmp, size_t(D / 256) * V * 144) == cudaSuccess;
         size_t offset = 0;
-        auto pack = [&](Matrix& mat, int width) {
-            const int count = D / 256 * width;
+        auto pack = [&](Matrix& mat, int in, int out) {
+            const int count = in / 256 * out;
             if (!ok || offset + count > blocks || cudaMemcpyAsync(tmp, mat.codes, size_t(count) * 144,
                     cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
                 ok = false;
                 return;
             }
             auto* meta = metadata_ + offset * 32;
-            kernels::maca_q4_pack_weights(tmp, mat.codes, meta, count, stream);
+            kernels::maca_q4_pack_weights(tmp, mat.codes, meta, in, out, stream);
             mat.meta = meta;
             offset += count;
         };
         try {
             for (auto& a : w_.layers) {
                 // Narrow K/V projections retain the native row layout for more parallel blocks.
-                for (Matrix* mat : {&a.q, &a.gate, &a.o}) pack(*mat, Q);
-                for (Matrix* mat : {&a.ff_gate, &a.up, &a.down}) pack(*mat, F);
+                pack(a.q, D, Q);
+                pack(a.gate, D, Q);
+                pack(a.o, Q, D);
+                pack(a.ff_gate, D, F);
+                pack(a.up, D, F);
+                pack(a.down, F, D);
             }
-            pack(w_.head, V);
+            pack(w_.head, D, V);
         } catch (const std::exception&) { ok = false; }
         if (cudaStreamSynchronize(stream) != cudaSuccess) ok = false;
         cudaStreamDestroy(stream);

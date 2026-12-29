@@ -188,9 +188,9 @@ void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
 
 bool native_mmvq_supported(int ggml_type) noexcept;
 #ifdef USE_MACA
-// Split packed Q4_K into contiguous 128-byte codes and 32-byte metadata per block.
+// Split Q4_K into 128-byte codes and 32-byte metadata per block, interleaved across 16 outputs.
 // Destinations must be distinct from the source. One activation record is 32 bytes per 16 inputs.
-void maca_q4_pack_weights(const void* src, void* codes, void* meta, int blocks, void* stream);
+void maca_q4_pack_weights(const void* src, void* codes, void* meta, int in, int out, void* stream);
 void maca_q4_pack_input(const void* q81, void* packed, int in, int cols, void* stream);
 void maca_q4_k_wave(const void* codes, const void* meta, const void* packed, float* y,
                     int in, int out, int cols, void* stream);
